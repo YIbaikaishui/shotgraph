@@ -1,0 +1,91 @@
+{
+  "name": "shotgraph",
+  "version": "0.1.0",
+  "description": "BYO-model, framework-agnostic AI video production harness: three LangGraph state machines for short-drama planning, workflow creation and reference-fixed editing, plus a deterministic QA verifier and bounded rework loop.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "ai-video",
+    "video-production",
+    "langgraph",
+    "state-machine",
+    "storyboard",
+    "short-drama",
+    "orchestration",
+    "harness",
+    "qa"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/YIbaikaishui/shotgraph.git"
+  },
+  "homepage": "https://github.com/YIbaikaishui/shotgraph#readme",
+  "bugs": {
+    "url": "https://github.com/YIbaikaishui/shotgraph/issues"
+  },
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./testing": {
+      "import": {
+        "types": "./dist/testing.d.ts",
+        "default": "./dist/testing.js"
+      },
+      "require": {
+        "types": "./dist/testing.d.cts",
+        "default": "./dist/testing.cjs"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "docs",
+    "LICENSE",
+    "README.md",
+    "README.zh-CN.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsup && node scripts/demo.mjs --bundle-only",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "demo": "node scripts/demo.mjs",
+    "prepublishOnly": "npm run build"
+  },
+  "dependencies": {
+    "@langchain/core": "^1.1.39",
+    "@langchain/langgraph": "^1.2.7",
+    "@langchain/langgraph-checkpoint": "^1.0.1",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.5",
+    "@types/node": "^22.20.8",
+    "esbuild": "^0.28.2",
+    "eslint": "^9.39.5",
+    "tsup": "^8.5.1",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.77.0",
+    "vitest": "^4.1.12"
+  }
+}
