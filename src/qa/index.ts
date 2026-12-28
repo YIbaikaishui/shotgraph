@@ -1,3 +1,4 @@
+export { ShotgraphError } from '../shared/errors'
 export type {
   QaExecutionStatus,
   QaIssue,

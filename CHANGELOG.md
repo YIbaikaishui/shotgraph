@@ -4,10 +4,26 @@ All notable changes to `shotgraph` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] — 2026-12-28
+
+Adds a standalone `shotgraph/qa` entry so the QA gate and rework loop can be embedded without the orchestration stack. The root entry keeps every export it had in `0.1.0`; `verifyStoryboardWorkflow`, `runQaReworkLoop`, `QA_RULES`, `DEFAULT_QA_OPTIONS` and `DEFAULT_QA_REWORK_MAX_ROUNDS` from `shotgraph/qa` are the same bindings as from `shotgraph`.
+
+### Added
+
+- **`shotgraph/qa` subpath entry** (`dist/qa.js` / `dist/qa.cjs` + `.d.ts` / `.d.cts`) exporting the QA gate and bounded rework loop without loading LangGraph or zod. The built entry has zero third-party value imports; the root entry still imports `@langchain/*` and `zod`, so `npm install shotgraph` continues to install them as `dependencies` — the saving is in runtime loading and bundling, not install size. Measured locally on Node 22.22.2 from the packed tarball installed into an empty project (one cold `node` process per sample, `await import(entry)`, 8 runs each): `shotgraph/qa` 2.4–3.9 ms (median 2.6) vs `shotgraph` 481–553 ms (median 507); `require('shotgraph/qa')` loads 0 `@langchain`/`zod` modules vs 456 for `require('shotgraph')`. `dist/qa.js` 9,373 B gzipped vs `dist/index.js` 61,887 B; the published `0.1.0` root (registry install, same method) measured 469–583 ms, i.e. unchanged in load time. The root bundle is ~1 KB gzipped larger than `0.1.0` because of the `character-reference-unresolved` QA rule already present in this working tree, not the subpath.
+- `examples/qa-only.ts` — a dependency-free gate that reads `tmp/demo/*.workflow.json`, runs `verifyStoryboardWorkflow` from `shotgraph/qa` and exits non-zero on failure — 1 = a workflow failed the gate, 2 = artifacts not found (`npx tsx examples/qa-only.ts [dir]`). Compile-checked by `npm run typecheck`.
+- `tests/qa-entry.test.ts` — asserts report parity between `shotgraph/qa` and the root export, the QA source closure staying free of bare specifiers, and the manifest/tsup/tsconfig wiring.
+- `ShotgraphError` is exported from `shotgraph/qa` (it is thrown by `verifyStoryboardWorkflow` with `code: 'INVALID_QA_TARGET'`). With `splitting: false` the class is inlined per entry, so `instanceof` across entries is not guaranteed; match on `.code` (or `.name`) as documented.
+- QA rule `character-references` now reports `character-reference-unresolved` when a `{{nodeId.field}}` placeholder in a video node's `config.image_url` / `config.image_urls` does not resolve to a real node, or — with `runtime` evidence — to a node that has not `succeeded`. Previously a dangling reference (e.g. character cards dropped by a host-side filter) passed at 100 as long as `@图片N` and `image_urls.length` agreed. This can fail graphs that used to pass; it is intended, and a referenced node's own failure still also produces `runtime-status-failed` (rule 2). Documented in `docs/qa-verifiers.md`.
+
+### Changed
+
+- `README.md` / `README.zh-CN.md`: new "embedding" section after the comparison table — which entry to import, how to drop the gate into an existing pipeline or CI, a four-port adapter sketch, measured load/bundle differences, and when a comparison project is the better fit (each with its official repository/package link).
+- Version prepared locally as `0.2.0` in `package.json`, `package-lock.json` and the demo's reported version. `0.1.0` stays published on npm at commit `34257ae`; no tags were created for this release yet, and the changelog links point at commits instead of non-existent `releases/tag` pages.
 
 ### Fixed
 
+- `extractJsonObject` now tolerates real model replies: it scans top-level balanced `{...}` spans with string / escape awareness, prefers the last complete object in a ` ```json ` fence (falling back to the whole reply), and skips prose brace examples and truncated spans instead of swallowing them into one greedy match. A 12-form reply matrix that failed 6/12 before now fails only on prose-without-JSON. Every input that parsed before returns the same value, including a bare `{}`.
 - Documentation: `omniweave` is now described accurately in `README.md`, `README.zh-CN.md` and `docs/ports.md` — a provider-agnostic **media generation orchestration SDK** used by the **executor** to run the materialized `image` / `video` / `audio` generation nodes (fallback chains, async polling, budget guardrails, usage accounting). It is **not** a `MediaPort` implementation: probing, clipping and frame extraction stay with FFmpeg / ffprobe or another media adapter, and compose stays in the executor's renderer. The Mermaid architecture diagram, the ports table and the example code were rewritten accordingly, replacing non-existent calls with the real `createClient` / `ProviderTaskType` / `client.run` API (type-checked against both packages).
 
 ## [0.1.0] — 2026-12-27
@@ -46,5 +62,4 @@ First public release: a BYO-model, framework-agnostic AI video production harnes
 
 - No vendor SDKs, no credentials, no network calls in the library. All external I/O goes through host-provided ports; `JsonFileExporter` reduces output names to a safe basename inside its output directory. See [`SECURITY.md`](./SECURITY.md).
 
-[Unreleased]: https://github.com/YIbaikaishui/shotgraph/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/YIbaikaishui/shotgraph/releases/tag/v0.1.0
+[0.1.0]: https://github.com/YIbaikaishui/shotgraph/commit/34257aea972e0cd9d953e18202b1ff2172239eda

@@ -1,6 +1,6 @@
 {
   "name": "shotgraph",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "BYO-model, framework-agnostic AI video production harness: three LangGraph state machines for short-drama planning, workflow creation and reference-fixed editing, plus a deterministic QA verifier and bounded rework loop.",
   "license": "MIT",
   "type": "module",
@@ -48,6 +48,16 @@
       "require": {
         "types": "./dist/testing.d.cts",
         "default": "./dist/testing.cjs"
+      }
+    },
+    "./qa": {
+      "import": {
+        "types": "./dist/qa.d.ts",
+        "default": "./dist/qa.js"
+      },
+      "require": {
+        "types": "./dist/qa.d.cts",
+        "default": "./dist/qa.cjs"
       }
     },
     "./package.json": "./package.json"

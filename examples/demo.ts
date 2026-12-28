@@ -47,7 +47,7 @@ import {
 } from '../src/index'
 import { JsonFileExporter, createMockPorts, type InMemoryWorkflowStore } from '../src/testing'
 
-export const DEMO_PACKAGE_VERSION = '0.1.0'
+export const DEMO_PACKAGE_VERSION = '0.2.0'
 export const DEMO_USER_ID = 'demo-user'
 
 const DEMO_STORY_ORIGINAL = '林小满在夜里的大学宿舍楼门口等陈学长，两人因为一封旧信重逢又起争执，最后老板娘拿着水电费单推门打断，两人相视而笑。'

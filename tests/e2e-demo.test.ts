@@ -256,7 +256,7 @@ describe('offline demo — artifacts on disk', () => {
       files: string[]
     }
     expect(summary.package).toBe('shotgraph')
-    expect(summary.version).toBe('0.1.0')
+    expect(summary.version).toBe('0.2.0')
     expect(summary.offline).toBe(true)
     expect(summary.modes).toHaveLength(4)
     expect(summary.modes.map((mode) => mode.mode)).toEqual(['original', 'reference_video', 'video_inspired', 'reference_fixed'])

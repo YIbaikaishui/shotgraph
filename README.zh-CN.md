@@ -255,6 +255,7 @@ AI 视频模型容易"漂"：同一个角色三个镜头后换了张脸。Shotgr
 
 ```ts
 import { verifyStoryboardWorkflow, runQaReworkLoop } from 'shotgraph'
+// 只要门禁的进程？import { verifyStoryboardWorkflow } from 'shotgraph/qa' —— 同一组绑定，不加载 LangGraph 与 zod。
 
 const report = verifyStoryboardWorkflow({ ...storedWorkflow.payload, runtime })
 // report.passed、report.score（0–100）、report.issues[]、report.rules[5]、report.stats
@@ -265,7 +266,7 @@ const report = verifyStoryboardWorkflow({ ...storedWorkflow.payload, runtime })
 | 1 | `video-outputs` | 每个 `video` 节点都有运行时证据，且产物 URL 非空可访问（`outputUrl` 或 `outputs.output_url` / `video_url` / `url`）；未解析的 `{{...}}` 占位符判为无效。未提供 `runtime` 时记为 skipped 警告。 |
 | 2 | `execution-status` | 每个 `image` / `video` / `audio` / `compose` 节点都在 `runtime` 中且 `status: 'succeeded'`；可选 `tasks[]` 必须全部成功且指向真实节点；指向未知节点的 runtime 记录只告警。未提供 `runtime` 时记为 skipped 警告。 |
 | 3 | `shot-parameters` | 项目与节点画幅在支持集合内且一致；视频时长有限且在 1–15 秒内；镜头时长与对应视频节点一致；30 秒 / 60 秒原创故事必须是 8 秒 × 4 或 10 秒 × 6；图片/视频 prompt 非空且 12–4000 字符；音频节点 TTS `script` 非空。 |
-| 4 | `character-references` | `@图片N` token 不越出 `image_urls`、标签已知（已声明角色或 `项目参考`）、无下标/名称冲突、只引用该镜头绑定的角色；`image-reference` 节点上还必须按 `shot.characterIds` 顺序出现并补齐每个绑定角色。孤立角色、超预算角色和未重写的裸 `@名字` 为警告。 |
+| 4 | `character-references` | `@图片N` token 不越出 `image_urls`、标签已知（已声明角色或 `项目参考`）、无下标/名称冲突、只引用该镜头绑定的角色；`image-reference` 节点上还必须按 `shot.characterIds` 顺序出现并补齐每个绑定角色。`image_url` / `image_urls` 里的 `{{nodeId.field}}` 占位符必须解析到真实节点（提供 `runtime` 时还须成功）。孤立角色、超预算角色和未重写的裸 `@名字` 为警告。 |
 | 5 | `compose-graph` | 多个视频节点时必须恰好一个 `compose` 节点；`config.inputNodeIds` 与入边都与镜头顺序一致；`compose_mode` 为 `concat`；提供 `runtime` 时，每个输入与 compose 自身都必须成功且产物有效。 |
 
 **评分：** `score = clamp(0, 100, 100 − 20 × errors − 5 × warnings)`；`passed` 为真当且仅当 error 级问题为零。静态模式（不传 `runtime`）下规则 1、2 各产生一条警告，因此结构完美的图在补上执行证据之前得 90 分。
@@ -295,7 +296,7 @@ npm run demo
 输出示例（实际计算约 0.1–0.3 秒，端到端远低于 5 秒）：
 
 ```
-Shotgraph v0.1.0 — offline demo (no API keys, no network)
+Shotgraph v0.2.0 — offline demo (no API keys, no network)
   ✓ original         wf-0001  11 nodes / 21 edges  QA 100/100 passed  Shotgraph - 宿舍夜谈
   ✓ reference_video  wf-0002   5 nodes /  4 edges  QA 100/100 passed  Shotgraph - 参考视频改编 - ...
   ✓ video_inspired   wf-0003  10 nodes /  9 edges  QA 100/100 passed  Shotgraph - 夜行新章
@@ -511,12 +512,99 @@ export async function executeGenerationNode(
 
 ---
 
+## 如何嵌入已有流水线
+
+Shotgraph 提供三个入口，按需要选最小的那个即可；它们就是普通的包子路径，不需要额外配置：
+
+| 入口 | 第三方运行时 import | 适用场景 |
+| --- | --- | --- |
+| [`shotgraph`](https://www.npmjs.com/package/shotgraph) | `@langchain/core`、`@langchain/langgraph`、`@langchain/langgraph-checkpoint`、`zod` | 需要规划器、三条状态机与 Runner。 |
+| `shotgraph/qa` | 无 —— 构建产物除包内文件外不 import 任何东西 | 已经有物化好的 payload，只需要确定性门禁与有界返工循环：独立 QA worker、CI 步骤、发布门禁、网关。 |
+| `shotgraph/testing` | 无（仅 Node 内置：`fs/promises`、`path`） | 测试与原型：确定性的 mock 端口。 |
+
+`shotgraph/qa` 导出 `verifyStoryboardWorkflow`、`runQaReworkLoop`、`QA_RULES`、`DEFAULT_QA_OPTIONS`、`DEFAULT_QA_REWORK_MAX_ROUNDS`、`pickRuntimeOutputUrl` 与 `ShotgraphError` —— 与根入口 re-export 的是同一组绑定，改 import 路径不改变行为。
+
+```ts
+// 只要门禁：不需要 runner、LLM 或模型目录。
+import { verifyStoryboardWorkflow } from 'shotgraph/qa'
+
+const report = verifyStoryboardWorkflow(stored.payload) // 静态图检查
+const withRuntime = verifyStoryboardWorkflow({ ...stored.payload, runtime }) // 执行器跑完之后
+if (!report.passed) process.exitCode = 1
+```
+
+### 运行时加载与安装体积要分开看
+
+- **安装**：`npm install shotgraph` 仍会把 `@langchain/*` 与 `zod` 作为正式依赖装下来。子路径不会缩小 `node_modules`，本文也不做这个声明。
+- **运行时**：QA 入口只加载、打包自己的代码。本机实测（Node 22.22.2；把打包产物装进空项目，每个样本一个冷启动 `node` 进程，`await import(entry)`，各跑 8 次）：`shotgraph/qa` 2.4–3.9 ms（中位数 2.6），`shotgraph` 481–553 ms（中位数 507）；`require('shotgraph/qa')` 后 `require.cache` 中 0 个 `@langchain`/`zod` 模块，而 `require('shotgraph')` 会加载 456 个。构建产物：`dist/qa.js` 9,373 B（gzip）对 `dist/index.js` 61,887 B。同一测法下，从 registry 安装的已发布 `0.1.0` 根入口为 469–583 ms，因此根入口的导出与加载时间实际没有变化；这次改动没有让 Runner 变快。根入口构建产物体积比 `0.1.0` 大约 1 KB（gzip），来源是工作区里已有的 `character-reference-unresolved` QA 规则，而不是新子路径。
+
+### 把门禁接进已有工作流
+
+门禁是纯函数，只要 payload 在手上就能接：
+
+1. **执行器写回节点结果之后** —— 收集 `Record<nodeId, QaNodeRuntime>`（每个节点 `{ status, outputUrl }`），调用 `verifyStoryboardWorkflow({ ...payload, runtime: evidence })`。规则 1、2 与规则 5 的运行时部分随之生效；没有 `runtime` 时它们作为 skipped 警告，静态规则照常打分。
+2. **作为发布门禁** —— 把 `storedWorkflow.payload` 与导出物一起留存，在 CI 每次构建时重新验证，`report.passed === false` 就让任务失败。[`examples/qa-only.ts`](./examples/qa-only.ts) 是一个完整的小版本：`npm run demo` 之后执行 `npx tsx examples/qa-only.ts tmp/demo`；退出码 0 = 全部通过，1 = 有工作流未过门禁，2 = 找不到产物。无额外依赖。
+3. **围绕自己的渲染器做返工循环** —— 传入 `verify` 与 `rework(candidate, report)`，只重跑 `report.issues` 点名的节点；`runQaReworkLoop` 在首次通过时停止，且不会超过 `maxRounds`。
+
+如果你已经在用 Runner，则什么都不用改：`shotgraph` 根入口包含同样的 QA 函数，[快速开始](#30-秒快速开始)已经直接从根入口调用 `verifyStoryboardWorkflow`。
+
+### 不经过 Runner 时的最小宿主接入
+
+`createShotgraphRunner` 只需要四个小接口。先实现你所用模式会真正调用的方法（例如 `MediaPort` 的抽帧只有 video-inspired 与 reference-fixed 会用到），用到其他模式时再补齐对应实现。下面是形状示意，不是仓内文件：
+
+```ts
+import { createShotgraphRunner, materializeAiShortStoryboard, type ShotgraphPorts } from 'shotgraph'
+
+const ports: ShotgraphPorts = {
+  // 你的对话接口。返回模型原始文本；JSON 的提取与校验由 Shotgraph 完成。
+  llm: { invokeStoryboardPlan: async (messages) => (await postJson('/v1/chat', { messages })).text },
+  // 你的目录 / 计价。original 调 planStoryboardVideo；reference-fixed 调 validateReferenceFixedModel。
+  modelSelection: {
+    planStoryboardVideo: async (input) => myModelRouter.plan(input),
+    validateReferenceFixedModel: ({ modelId }) => { if (!myCatalog.has(modelId)) throw new Error(`unknown model ${modelId}`) },
+  },
+  // FFmpeg / ffprobe（或转码服务）。只有 video-inspired 与 reference-fixed 需要抽帧。
+  media: {
+    probeSourceVideo: async (url) => myFfprobe(url),
+    clipSegments: async (url, segments) => myFfmpegClipper(url, segments),
+    extractDenseFrames: async (url, count) => myFrameExtractor(url, count),
+    extractFrameAtTimestamps: async (url, timestamps) => myFrameExtractor(url, timestamps),
+  },
+  // 任意持久化：原型用 Map，生产用你的数据库。
+  workflow: {
+    create: async (userId, payload) => myStore.insert(userId, payload),
+    start: async (id, userId) => myQueue.enqueue(id, userId),
+    delete: async (id) => myStore.remove(id),
+    get: async (id) => myStore.find(id),
+    list: async (filter) => myStore.query(filter),
+  },
+}
+
+const runner = createShotgraphRunner(ports)
+// 或者：shots / characters 已由你自己产出，直接跳过分镜规划做物化：
+const materialized = materializeAiShortStoryboard({ project, beats, shots, characters })
+// materialized → { beats, shots, nodes, edges }；装进你的 WorkflowCreatePayload 后即可交给 QA 与存储。
+```
+
+### 什么时候该选对照项目
+
+下面这些是应用、编辑器或渲染器，而不是可嵌入的 TypeScript 库 —— 这是区别，不是优劣判断。想要它们本身提供的形态时，选它们：
+
+- [**MoneyPrinterTurbo**](https://github.com/harry0703/MoneyPrinterTurbo)（Python 应用）—— 想要开箱即用的"主题 → 素材短视频"生成（含 TTS 与字幕），且部署在 Python 侧。npm 上没有同名包（`moneyprinterturbo` 未被占用）。
+- [**Toonflow**](https://github.com/HBAI-Ltd/Toonflow-app)（TypeScript/Vue 应用）—— 想要面向终端用户的短剧 / 漫剧工作台，带无限画布、Agent 与资产管理。npm 上没有同名包（`toonflow` 未被占用）。
+- [**Hyperframes**](https://github.com/heygen-com/hyperframes)（[npm `hyperframes`](https://www.npmjs.com/package/hyperframes)）—— 想用 HTML/CSS 编写帧与时间线并渲染成 MP4，即代码驱动的动效设计。它是渲染器 / 编辑器，可以接在 Shotgraph 下游（通过你的 `MediaPort` 与渲染器），而不是替代规划与验收层。
+
+当问题出在生成之外的那一层时选 Shotgraph：决定有哪些镜头、物化成一致的节点图、保持角色参考图对齐，并拒绝放出过不了硬门禁的图 —— 全部发生在你自己的后端、用你自己的模型。
+
+---
+
 ## 仓库结构
 
 ```
 src/
   index.ts            公共 API（ESM/CJS + 类型）
   testing.ts          shotgraph/testing 入口（Mock 与默认实现）
+  qa/index.ts         shotgraph/qa 入口（门禁 + 返工循环，运行时不含 LangGraph/zod）
   ports/              LlmPort · ModelSelectionPort · MediaPort · WorkflowStorePort + defaults.ts
   runner/             plan-graph · create-graph · reference-fixed-graph · 门面
   short-drama/        原创故事规划、提示词（中/英）、草稿构建
@@ -525,13 +613,14 @@ src/
   video-inspired/     抽帧、角色抽取、肖像抽取、新故事规划
   shared/             物化器、参考 token、提示词选项、zod schema、工具函数
   agent/              多 Agent 编排器（LangGraph react agents）与提示词辅助
-  qa/                 verifyStoryboardWorkflow · runQaReworkLoop
+  qa/                 verifyStoryboardWorkflow · runQaReworkLoop（shotgraph/qa 入口）
 examples/
   demo.ts             离线四路径 Demo（npm run demo）
   quickstart.ts       通过类型检查的 30 秒快速开始
+  qa-only.ts          shotgraph/qa 的 CI 门禁：读取已存工作流，退出码 0/1/2
 scripts/
   demo.mjs            快速启动器：用 esbuild 预打包一次 examples/demo.ts，再由 Node 直接运行
-tests/                Vitest 测试套件（单测、状态机、QA、端到端 Demo）
+tests/                Vitest 测试套件（单测、状态机、QA、qa 入口、端到端 Demo）
 docs/                 ports.md · adding-a-planning-mode.md · qa-verifiers.md
 ```
 
@@ -554,7 +643,7 @@ npm run demo        # 离线 Demo → tmp/demo/
 
 ## 状态
 
-`0.1.0` 是首个公开版本。API 面刻意保持精简：三条状态机、一个物化器、四个端口、一个 QA 验证器、一个返工循环。破坏性变更会记录在 [`CHANGELOG.md`](./CHANGELOG.md) 并遵循 semver。
+`0.2.0` 是当前源码版本（已在本地准备；npm 上已发布的仍是 `0.1.0`）。API 面刻意保持精简：三条状态机、一个物化器、四个端口、一个 QA 验证器、一个返工循环 —— QA 部分既可从根入口获取，也可单独从 `shotgraph/qa` 获取。破坏性变更会记录在 [`CHANGELOG.md`](./CHANGELOG.md) 并遵循 semver。
 
 ## 协议
 

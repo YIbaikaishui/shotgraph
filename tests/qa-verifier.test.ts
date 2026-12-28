@@ -589,6 +589,112 @@ describe('verifyStoryboardWorkflow — rule 4 character-references', () => {
   })
 })
 
+describe('verifyStoryboardWorkflow — rule 4 unresolved reference placeholders', () => {
+  it('image_urls 指向不存在的节点时报 character-reference-unresolved（即使 runtime 全绿）', () => {
+    const payload = payloadClone()
+    const node = findNode(payload, 'video-shot-1')
+    node.config.image_urls = ['{{charcard-999.output_url}}']
+
+    const report = verifyStoryboardWorkflow({ ...payload, runtime: runtimeClone() })
+
+    expect(report.passed).toBe(false)
+    const rule = ruleOf(report, 'character-references')
+    const unresolved = rule.issues.filter((issue) => issue.code === 'character-reference-unresolved')
+    expect(unresolved).toHaveLength(1)
+    expect(unresolved[0]).toMatchObject({
+      severity: 'error',
+      nodeId: 'video-shot-1',
+      ruleId: 'character-references',
+    })
+    expect(unresolved[0]?.message).toContain('{{charcard-999.output_url}}')
+    expect(unresolved[0]?.message).toContain('charcard-999')
+    expect(unresolved[0]?.suggestion.length).toBeGreaterThan(0)
+  })
+
+  it('image_url 主视觉引用指向不存在的节点同样被拦下', () => {
+    const payload = payloadClone()
+    const node = findNode(payload, 'video-shot-2')
+    node.config.image_url = '{{ai-short-primary-image-missing.output_url}}'
+
+    const report = verifyStoryboardWorkflow({ ...payload, runtime: runtimeClone() })
+
+    expect(report.passed).toBe(false)
+    expect(codesOf(report, 'character-references')).toEqual(['character-reference-unresolved'])
+    expect(ruleOf(report, 'character-references').issues[0]?.nodeId).toBe('video-shot-2')
+  })
+
+  it('上游角色卡运行时失败：视频节点报 unresolved，同时 execution-status 报 runtime-status-failed', () => {
+    const runtime = runtimeClone()
+    runtime['charcard-1'] = { status: 'failed', error: 'image 503' }
+
+    const report = verifyStoryboardWorkflow({ ...fixture.payload, runtime })
+
+    expect(report.passed).toBe(false)
+    const unresolved = report.issues.filter((issue) => issue.code === 'character-reference-unresolved')
+    // video-shot-1 与任何引用 charcard-1 的镜头都拿到 unresolved，且指向视频节点。
+    expect(unresolved.length).toBeGreaterThanOrEqual(1)
+    expect(unresolved.every((issue) => issue.nodeId?.startsWith('video-shot-'))).toBe(true)
+    expect(unresolved.some((issue) => issue.nodeId === 'video-shot-1')).toBe(true)
+    expect(unresolved[0]?.message).toContain('charcard-1')
+    expect(codesOf(report, 'execution-status')).toContain('runtime-status-failed')
+  })
+
+  it('同一占位符重复出现只报一次', () => {
+    const payload = payloadClone()
+    const node = findNode(payload, 'video-shot-1')
+    node.config.image_urls = ['{{charcard-999.output_url}}', '{{charcard-999.output_url}}']
+
+    const report = verifyStoryboardWorkflow({ ...payload, runtime: runtimeClone() })
+
+    expect(codesOf(report, 'character-references').filter((code) => code === 'character-reference-unresolved')).toHaveLength(1)
+  })
+
+  it('正常规划阶段（未提供 runtime）的合法占位符不误判', () => {
+    const report = verifyStoryboardWorkflow(fixture.payload)
+
+    expect(report.passed).toBe(true)
+    expect(report.score).toBe(90)
+    expect(report.issues.map((issue) => issue.code)).toEqual([
+      'execution-evidence-missing',
+      'execution-evidence-missing',
+    ])
+    expect(codesOf(report, 'character-references')).toEqual([])
+  })
+
+  it('普通 URL（mock/https/data）不受影响', () => {
+    const payload = minimalPayload()
+    payload.nodes[0]!.config.image_url = 'https://cdn.example.com/primary.png'
+    payload.nodes[0]!.config.image_urls = ['data:image/svg+xml,one', 'mock://images/x.svg']
+
+    const report = verifyStoryboardWorkflow({ ...payload, runtime: minimalRuntime() })
+
+    expect(report.passed).toBe(true)
+    expect(report.score).toBe(100)
+  })
+
+  it('引用自身节点等合法 {{nodeId}} 在 runtime 成功时通过', () => {
+    const payload = minimalPayload()
+    payload.nodes[0]!.config.image_url = '{{image-source.output_url}}'
+    payload.nodes.push({ id: 'image-source', type: 'image', config: { prompt: MINIMAL_PROMPT } })
+    const runtime = minimalRuntime({ 'image-source': { status: 'succeeded', outputUrl: 'mock://images/source.svg' } })
+
+    const report = verifyStoryboardWorkflow({ ...payload, runtime })
+
+    expect(report.passed).toBe(true)
+    expect(codesOf(report, 'character-references')).toEqual([])
+  })
+
+  it('静态模式下未知节点引用仍然报错（不需要 runtime 即可发现）', () => {
+    const payload = payloadClone()
+    findNode(payload, 'video-shot-1').config.image_urls = ['{{charcard-999.output_url}}']
+
+    const report = verifyStoryboardWorkflow(payload)
+
+    expect(report.passed).toBe(false)
+    expect(codesOf(report, 'character-references')).toEqual(['character-reference-unresolved'])
+  })
+})
+
 describe('verifyStoryboardWorkflow — rule 5 compose-graph', () => {
   it('多个视频节点缺少 compose 节点时失败', () => {
     const payload = payloadClone()

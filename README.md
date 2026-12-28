@@ -255,6 +255,7 @@ The five hard metrics traditionally lived inside an "editor" prompt. Shotgraph s
 
 ```ts
 import { verifyStoryboardWorkflow, runQaReworkLoop } from 'shotgraph'
+// Gate-only process? import { verifyStoryboardWorkflow } from 'shotgraph/qa' — same bindings, no LangGraph or zod loaded.
 
 const report = verifyStoryboardWorkflow({ ...storedWorkflow.payload, runtime })
 // report.passed, report.score (0–100), report.issues[], report.rules[5], report.stats
@@ -265,7 +266,7 @@ const report = verifyStoryboardWorkflow({ ...storedWorkflow.payload, runtime })
 | 1 | `video-outputs` | Every `video` node has runtime evidence with a non-empty, accessible output URL (`outputUrl`, or `outputs.output_url` / `video_url` / `url`); unresolved `{{...}}` placeholders are invalid. Without `runtime`, the rule is reported as a skipped warning. |
 | 2 | `execution-status` | Every `image` / `video` / `audio` / `compose` node exists in `runtime` with `status: 'succeeded'`; optional `tasks[]` must all be succeeded and point at real nodes; runtime entries for unknown nodes only warn. Without `runtime`, skipped warning. |
 | 3 | `shot-parameters` | Project and node aspect ratios are in the supported set and agree; video durations are finite and within 1–15 s; shot durations match their linked video nodes; a 30 s / 60 s original story must be 8 s × 4 or 10 s × 6; image/video prompts are non-empty and 12–4000 chars; audio nodes have a non-empty TTS `script`. |
-| 4 | `character-references` | `@图片N` tokens stay within `image_urls`, use known labels (declared characters or `项目参考`), have no index/name conflicts, only reference characters bound to that shot, and — on `image-reference` nodes — appear in `shot.characterIds` order with every bound character injected. Orphans, over-budget casts and un-rewritten bare `@名字` are warnings. |
+| 4 | `character-references` | `@图片N` tokens stay within `image_urls`, use known labels (declared characters or `项目参考`), have no index/name conflicts, only reference characters bound to that shot, and — on `image-reference` nodes — appear in `shot.characterIds` order with every bound character injected. `{{nodeId.field}}` placeholders in `image_url` / `image_urls` must resolve to real nodes (and, with `runtime`, to succeeded ones). Orphans, over-budget casts and un-rewritten bare `@名字` are warnings. |
 | 5 | `compose-graph` | More than one video node requires exactly one `compose` node; `config.inputNodeIds` and the incoming edges both match the video nodes in shot order; `compose_mode` is `concat`; with `runtime`, every input and the compose node itself must have succeeded with a valid output. |
 
 **Scoring:** `score = clamp(0, 100, 100 − 20 × errors − 5 × warnings)`; `passed` is true when there are zero error-severity issues. In static mode (no `runtime`) rules 1 and 2 emit one warning each, so a structurally perfect graph scores 90 until execution evidence is attached.
@@ -295,7 +296,7 @@ npm run demo
 Output (about 0.1–0.3 s of actual work, well under 5 s end-to-end):
 
 ```
-Shotgraph v0.1.0 — offline demo (no API keys, no network)
+Shotgraph v0.2.0 — offline demo (no API keys, no network)
   ✓ original         wf-0001  11 nodes / 21 edges  QA 100/100 passed  Shotgraph - 宿舍夜谈
   ✓ reference_video  wf-0002   5 nodes /  4 edges  QA 100/100 passed  Shotgraph - 参考视频改编 - ...
   ✓ video_inspired   wf-0003  10 nodes /  9 edges  QA 100/100 passed  Shotgraph - 夜行新章
@@ -511,12 +512,101 @@ Once the `image` / `video` / `audio` nodes have runtime evidence, re-run `verify
 
 ---
 
+## Embedding Shotgraph in an existing pipeline
+
+Shotgraph ships three entry points. Pick the smallest one that does the job — they are plain package subpaths, so there is nothing to configure:
+
+| Entry | Third-party runtime imports | Use it when |
+| --- | --- | --- |
+| [`shotgraph`](https://www.npmjs.com/package/shotgraph) | `@langchain/core`, `@langchain/langgraph`, `@langchain/langgraph-checkpoint`, `zod` | You want the planners, the three state machines and the runner. |
+| `shotgraph/qa` | none — the built file imports nothing outside the package | You already have a materialized payload and only need the deterministic gate and the bounded rework loop: an independent QA worker, a CI step, a publish gate, a gateway. |
+| `shotgraph/testing` | none (Node built-ins only: `fs/promises`, `path`) | Tests and prototypes: deterministic mock ports. |
+
+`shotgraph/qa` exports `verifyStoryboardWorkflow`, `runQaReworkLoop`, `QA_RULES`, `DEFAULT_QA_OPTIONS`, `DEFAULT_QA_REWORK_MAX_ROUNDS`, `pickRuntimeOutputUrl` and `ShotgraphError` — the same bindings the root entry re-exports, so you can switch imports without changing behaviour.
+
+```ts
+// Only the gate: no runner, no LLM, no model catalog.
+import { verifyStoryboardWorkflow } from 'shotgraph/qa'
+
+const report = verifyStoryboardWorkflow(stored.payload) // static graph check
+const withRuntime = verifyStoryboardWorkflow({ ...stored.payload, runtime }) // after your executor ran
+if (!report.passed) process.exitCode = 1
+```
+
+### Runtime loading vs install size
+
+Keep the two separate:
+
+- **Install**: `npm install shotgraph` still installs `@langchain/*` and `zod` as regular dependencies. The subpath does not shrink `node_modules`, and this README does not claim it does.
+- **Runtime**: the QA entry loads and bundles only its own code. Measured on this machine (Node 22.22.2, package installed from the packed tarball into an empty project, one cold `node` process per sample, `await import(entry)`, 8 runs each): `shotgraph/qa` 2.4–3.9 ms (median 2.6) vs `shotgraph` 481–553 ms (median 507); `require('shotgraph/qa')` leaves 0 `@langchain`/`zod` modules in `require.cache` while `require('shotgraph')` loads 456. Built output: `dist/qa.js` 9,373 B gzipped vs `dist/index.js` 61,887 B. The published `0.1.0` root (installed from the registry, same method) measured 469–583 ms, so the root entry is unchanged in load time and exports; nothing here makes the runner faster. The root bundle is ~1 KB gzipped larger than `0.1.0` because of the `character-reference-unresolved` QA rule already in this working tree, not because of the new subpath.
+
+### Adding the gate to a pipeline you already have
+
+The gate is a pure function over data, so it drops in wherever the payload already exists:
+
+1. **After your executor writes node results** — collect a `Record<nodeId, QaNodeRuntime>` (`{ status, outputUrl }` per node) and call `verifyStoryboardWorkflow({ ...payload, runtime: evidence })`. Rules 1, 2 and the runtime half of rule 5 then run; without `runtime` they are reported as skipped warnings and the static rules still score the graph.
+2. **As a release gate** — store `storedWorkflow.payload` next to the export, re-verify in CI on every build, and fail the job on `report.passed === false`. [`examples/qa-only.ts`](./examples/qa-only.ts) is a complete small version of this: `npx tsx examples/qa-only.ts tmp/demo` after `npm run demo`; exit code 0 = pass, 1 = a workflow failed the gate, 2 = no artifacts found. No extra dependencies.
+3. **As a rework loop around your own renderer** — pass `verify` and a `rework(candidate, report)` that re-executes only the nodes named in `report.issues`; `runQaReworkLoop` stops on the first pass and never exceeds `maxRounds`.
+
+If you use the runner, nothing changes: `shotgraph` bundles the same QA functions, and the [Quickstart](#quickstart-30-seconds) already calls `verifyStoryboardWorkflow` from the root.
+
+### Minimum host integration (without the runner)
+
+`createShotgraphRunner` needs four small interfaces. Implement the methods your chosen mode actually calls (`MediaPort` frame extraction, for example, is only used by video-inspired and reference-fixed), and keep the rest as real implementations when you use those modes. This sketch is a shape, not a file in the repo:
+
+```ts
+import { createShotgraphRunner, materializeAiShortStoryboard, type ShotgraphPorts } from 'shotgraph'
+
+const ports: ShotgraphPorts = {
+  // Your chat endpoint. Return raw model text; Shotgraph extracts and validates the JSON.
+  llm: { invokeStoryboardPlan: async (messages) => (await postJson('/v1/chat', { messages })).text },
+  // Your catalog / pricing. `original` calls planStoryboardVideo; reference-fixed calls validateReferenceFixedModel.
+  modelSelection: {
+    planStoryboardVideo: async (input) => myModelRouter.plan(input),
+    validateReferenceFixedModel: ({ modelId }) => { if (!myCatalog.has(modelId)) throw new Error(`unknown model ${modelId}`) },
+  },
+  // FFmpeg / ffprobe (or a transcoder service). Frames are only needed by video-inspired and reference-fixed.
+  media: {
+    probeSourceVideo: async (url) => myFfprobe(url),
+    clipSegments: async (url, segments) => myFfmpegClipper(url, segments),
+    extractDenseFrames: async (url, count) => myFrameExtractor(url, count),
+    extractFrameAtTimestamps: async (url, timestamps) => myFrameExtractor(url, timestamps),
+  },
+  // Any persistence: a Map for a prototype, your database in production.
+  workflow: {
+    create: async (userId, payload) => myStore.insert(userId, payload),
+    start: async (id, userId) => myQueue.enqueue(id, userId),
+    delete: async (id) => myStore.remove(id),
+    get: async (id) => myStore.find(id),
+    list: async (filter) => myStore.query(filter),
+  },
+}
+
+const runner = createShotgraphRunner(ports)
+// Or, if you already produce shots/characters yourself, skip planning and materialize directly:
+const materialized = materializeAiShortStoryboard({ project, beats, shots, characters })
+// materialized → { beats, shots, nodes, edges }; wrap it in your WorkflowCreatePayload for QA / storage.
+```
+
+### When one of the comparison projects is the better choice
+
+All of these are applications, editors or renderers rather than embeddable TypeScript libraries — that is the difference, not a quality judgement. Choose them when you want what they are:
+
+- [**MoneyPrinterTurbo**](https://github.com/harry0703/MoneyPrinterTurbo) (Python app) — you want a ready-made topic → stock-footage video generator with TTS and subtitles, and a Python deployment. There is no npm package under that name (`moneyprinterturbo` is unclaimed on npm).
+- [**Toonflow**](https://github.com/HBAI-Ltd/Toonflow-app) (TypeScript/Vue app) — you want an out-of-the-box short-drama / motion-comic studio with a canvas, agents and asset management for end users. There is no npm package under that name (`toonflow` is unclaimed on npm).
+- [**Hyperframes**](https://github.com/heygen-com/hyperframes) ([npm `hyperframes`](https://www.npmjs.com/package/hyperframes)) — you want to author frames and timelines in HTML/CSS and render MP4, i.e. code-driven motion design. It is a renderer/editor; it can sit downstream of Shotgraph behind your `MediaPort` and renderer rather than replacing the planning and acceptance layer.
+
+Reach for Shotgraph when the problem is the layer around generation: deciding what shots exist, materializing a consistent node graph, keeping character references aligned, and refusing to ship a graph that fails the hard checks — inside your own backend, with your own models.
+
+---
+
 ## Repository layout
 
 ```
 src/
   index.ts            public API (ESM/CJS + types)
   testing.ts          shotgraph/testing entry (mocks & defaults)
+  qa/index.ts         shotgraph/qa entry (gate + rework loop, no LangGraph/zod at runtime)
   ports/              LlmPort · ModelSelectionPort · MediaPort · WorkflowStorePort + defaults.ts
   runner/             plan-graph · create-graph · reference-fixed-graph · facade
   short-drama/        original story planning, prompts (zh/en), draft building
@@ -529,9 +619,10 @@ src/
 examples/
   demo.ts             offline 4-path demo (npm run demo)
   quickstart.ts       compile-checked 30-second quickstart
+  qa-only.ts          shotgraph/qa CI gate over stored workflows (exit 0/1/2)
 scripts/
   demo.mjs            fast launcher: esbuild-bundles examples/demo.ts once, then runs it with Node
-tests/                Vitest suites (unit, state machine, QA, e2e demo)
+tests/                Vitest suites (unit, state machine, QA, qa entry, e2e demo)
 docs/                 ports.md · adding-a-planning-mode.md · qa-verifiers.md
 ```
 
@@ -554,7 +645,7 @@ npm run demo        # offline demo → tmp/demo/
 
 ## Status
 
-`0.1.0` is the first public release. The API surface is intentionally small: three graphs, one materializer, four ports, one QA verifier, one rework loop. Breaking changes will be documented in [`CHANGELOG.md`](./CHANGELOG.md) and follow semver.
+`0.2.0` is the current source version (prepared locally; `0.1.0` is what is published on npm). The API surface is intentionally small: three graphs, one materializer, four ports, one QA verifier, one rework loop — available from the root entry and, for the QA part alone, from `shotgraph/qa`. Breaking changes will be documented in [`CHANGELOG.md`](./CHANGELOG.md) and follow semver.
 
 ## License
 

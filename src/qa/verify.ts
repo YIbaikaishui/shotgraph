@@ -134,6 +134,30 @@ function roundScore(value: number): number {
 }
 
 /**
+ * Collects the `{{nodeId.field}}` placeholders in an image reference value. The node id is the
+ * text before the last `.` (the whole inner text when there is no dot), matching the materializer's
+ * `{{charcard-1.output_url}}` / `{{image-shot-1.output_url}}` convention.
+ */
+function collectImagePlaceholders(value: unknown): string[] {
+  if (typeof value !== 'string') {
+    return []
+  }
+  const placeholders: string[] = []
+  const matcher = /\{\{([^{}]+)\}\}/g
+  let match: RegExpExecArray | null
+  while ((match = matcher.exec(value)) !== null) {
+    placeholders.push(match[0])
+  }
+  return placeholders
+}
+
+function placeholderNodeId(placeholder: string): string {
+  const inner = placeholder.slice(2, -2).trim()
+  const dot = inner.lastIndexOf('.')
+  return dot > 0 ? inner.slice(0, dot) : inner
+}
+
+/**
  * Deterministically verifies a materialized storyboard workflow against the five hard QA gates.
  *
  * Pure function: no network, no filesystem, no clock. Pass `runtime` (and optionally `tasks`) inside
@@ -606,6 +630,42 @@ export function verifyStoryboardWorkflow(
     const shot = shotByVideoNodeId.get(node.id)
     const isCharacterInjectedGraph = node.config.mode === 'image-reference'
     const injectedCharacters = isCharacterInjectedGraph ? injectedCharactersForShot(shot) : []
+
+    // Every {{nodeId.field}} in the reference-image slots must point at a real node; when runtime
+    // evidence is supplied, that node must also have succeeded. Otherwise the prompt's @图片N
+    // tokens address an image that will never exist, even though the arrays line up.
+    const seenPlaceholders = new Set<string>()
+    for (const field of ['image_url', 'image_urls'] as const) {
+      const value = node.config[field]
+      const values = Array.isArray(value) ? value : [value]
+      for (const candidate of values) {
+        for (const placeholder of collectImagePlaceholders(candidate)) {
+          if (seenPlaceholders.has(placeholder)) continue
+          seenPlaceholders.add(placeholder)
+
+          const targetId = placeholderNodeId(placeholder)
+          const targetNode = nodeById.get(targetId)
+          const targetRuntime = targetNode ? runtime?.[targetId] : undefined
+          const unresolved = !targetNode
+            || (runtimeProvided && (!targetRuntime || targetRuntime.status !== 'succeeded'))
+          if (!unresolved) continue
+
+          const reason = !targetNode
+            ? `node "${targetId}" does not exist in the workflow`
+            : !targetRuntime
+              ? `node "${targetId}" has no runtime record`
+              : `node "${targetId}" has status "${targetRuntime.status ?? 'unknown'}"`
+          add(
+            'character-references',
+            'error',
+            'character-reference-unresolved',
+            `Video node "${node.id}" references ${placeholder} in config.${field} but ${reason}.`,
+            'Resolve the reference to a materialized, succeeded node, or drop the placeholder from image_url / image_urls before submitting the node.',
+            { nodeId: node.id, ...(shot ? { shotId: shot.id } : {}) },
+          )
+        }
+      }
+    }
 
     const indexToLabels = new Map<number, string>()
     const labelToIndices = new Map<string, number>()

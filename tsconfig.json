@@ -7,7 +7,8 @@
     "baseUrl": ".",
     "paths": {
       "shotgraph": ["./src/index.ts"],
-      "shotgraph/testing": ["./src/testing.ts"]
+      "shotgraph/testing": ["./src/testing.ts"],
+      "shotgraph/qa": ["./src/qa/index.ts"]
     },
     "types": ["node"],
     "strict": true,

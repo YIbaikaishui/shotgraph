@@ -212,6 +212,7 @@ For each video node:
 | --- | --- | --- |
 | `character-reference-invalid-index` | error | Index `< 1` (e.g. `@图片0`). |
 | `character-reference-dangling` | error | Index exceeds `config.image_urls.length` (or there are no `image_urls`). |
+| `character-reference-unresolved` | error | A `{{nodeId.field}}` placeholder in `config.image_url` or `config.image_urls` does not resolve: the node id (text before the last `.`) is not in `nodes`, or — when `runtime` is supplied — that node has no runtime record or is not `succeeded`. Checked in both static and runtime mode; identical placeholders in one node are reported once. |
 | `character-reference-unknown` | error | Label is not a declared character name (and not `项目参考`). Only checked when `characters` is provided. |
 | `character-reference-index-conflict` | error | One index maps to two different labels. |
 | `character-reference-name-conflict` | error | One label appears at two different indices. |
@@ -233,6 +234,7 @@ Notes:
 
 - Token checks (dangling / unknown / conflicts / unbound) apply to every video mode. The injection completeness checks (`order`, `missing`, `image-missing`, `budget-exceeded`) apply only to `image-reference` nodes — the graph produced for original stories, where character cards are injected. `video-edit` (reference-video / reference-fixed) and `image-to-video` (video-inspired) nodes describe cast without numbered tokens, so they are not required to contain `@图片N` tokens.
 - `@图片N项目参考` is always a valid label; project reference images occupy the slots after character cards.
+- `character-reference-unresolved` complements `character-reference-dangling`: the dangling check proves the token index lines up with `image_urls.length`, while the unresolved check proves those slots will actually hold images. A dangling placeholder node (e.g. cards dropped by a host-side filter) or a failed character-card run therefore fails the rule even when `image_urls` and the prompt agree. A referenced node's own failure also produces `runtime-status-failed` (rule 2); both are intentionally reported.
 - The check is purely syntactic against the workflow snapshot. It cannot know what an image at `image_urls[i]` depicts — it verifies that the materialized graph and prompt agree, which is what makes the provider mapping safe.
 
 ---
