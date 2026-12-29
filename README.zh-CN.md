@@ -293,6 +293,43 @@ npx tsx examples/replay-shot.ts tmp/demo   # 复用 9 个 · 重跑 video-shot-5
 
 ---
 
+## 导演工单 —— 这些镜头到底谁来验收
+
+规划、生成、QA 全部通过，成片仍然可能是错的：第 5 镜主角摘下眼镜，第 12 镜模型又给她戴了回去，而没有任何报告发现这件事。Shotgraph 为此加了一层**导演编排（director）**：管审查工单、镜头级批准与重拍决策，但不需要给每个细节常驻一个 agent：
+
+```ts
+import { planDirectorShoot, createDirectorSession, buildDirectorRerun } from 'shotgraph'
+
+const plan = planDirectorShoot({
+  workflowId: 'wf-director-20',
+  scenes: [{ id: 'S1', shotIds: ['video-shot-1', /* … */ 'video-shot-5'] }, /* S2..S4 */],
+  continuity: [
+    { shotId: 'video-shot-5', feature: 'glasses', state: 'off' },
+    { shotId: 'video-shot-18', feature: 'glasses', state: 'on' },
+  ],
+})
+
+const session = createDirectorSession(plan, { reviewers })   // 注入的专业 Agent（审查端口）
+const orders = session.dispatch(['scene-S1'])                // 幂等工单
+await session.review(['scene-S1'], evidenceByShot)           // 判定必须有真实产物
+
+const outcome = buildDirectorRerun({ plan, state: session.state, payload: stored.payload, attempt })
+// outcome.plan.rerun = ['video-shot-12', 'compose-final'] —— 其余镜头一律不重跑
+// outcome.settled    = false，直到重拍镜头被重新审查
+```
+
+| 模块 | 决定什么 |
+| --- | --- |
+| `planDirectorShoot` | 场景审查、连续性**区间**（第 6..17 镜必须保持 `glasses: off`）与表演节点，任务 id 稳定可持久化 |
+| `DirectorSession` | 派工 / 重放工单、记录带署名的判定、按镜头保存 `approvedRevision`、重拍或改版后只重开受影响的镜头 |
+| `buildDirectorRerun` | 把**已确认**的重拍转成节点级问题并复用 `planWorkflowRerun`；缺证据永远停在 `reinspect`，既不算通过也不触发重跑 |
+
+三条规则让这个区分真正生效：`approved` 与 `reshoot` 都必须有产出的审查证据（否则降级为 `reinspect`）；声明的观测与连续性预期冲突时，即使 Agent 说通过也强制重拍；批准属于**派工时的镜头版本**——改版只让该镜失效，相邻镜头的批准保留。中断后用 `session.serialize()` 恢复，不会重复派工。
+
+离线验证：`npx tsx examples/director-shoot.ts` 跑完 20 镜 / 4 场景的眼镜案例（8 张工单、只确认第 12 镜重拍、只重跑该镜 + 合成、修复后零重跑）。细节见 [`docs/director-work-orders.md`](./docs/director-work-orders.md)。
+
+---
+
 ## 离线 Demo
 
 ```bash
@@ -624,18 +661,20 @@ src/
   shared/             物化器、参考 token、提示词选项、zod schema、工具函数
   agent/              多 Agent 编排器（LangGraph react agents）与提示词辅助
   qa/                 verifyStoryboardWorkflow · runQaReworkLoop · planWorkflowRerun · nodeFingerprint（shotgraph/qa 入口）
+  director/           planDirectorShoot · DirectorSession · buildDirectorRerun（审查工单与重拍决策）
 examples/
   demo.ts             离线四路径 Demo（npm run demo）
   quickstart.ts       通过类型检查的 30 秒快速开始
   qa-only.ts          shotgraph/qa 的 CI 门禁：读取已存工作流，退出码 0/1/2；默认静态，加 --attempts 才按尝试历史判定
   replay-shot.ts      离线回放规划器：对一个已存工作流 + 尝试记录给出复用 / 重跑清单（退出码 0/1/2）
+  director-shoot.ts   离线 20 镜导演 Demo：8 张工单、恢复不重复派工、眼镜连续性重拍、修复后零重跑
 scripts/
   demo.mjs            快速启动器：用 esbuild 预打包一次 examples/demo.ts，再由 Node 直接运行
-tests/                Vitest 测试套件（单测、状态机、QA、qa 入口、端到端 Demo）
-docs/                 ports.md · adding-a-planning-mode.md · qa-verifiers.md
+tests/                Vitest 测试套件（单测、状态机、QA、qa 入口、导演模块、端到端 Demo）
+docs/                 ports.md · adding-a-planning-mode.md · qa-verifiers.md · director-work-orders.md
 ```
 
-更多文档：[`docs/ports.md`](./docs/ports.md) · [`docs/adding-a-planning-mode.md`](./docs/adding-a-planning-mode.md) · [`docs/qa-verifiers.md`](./docs/qa-verifiers.md) · [`CHANGELOG.md`](./CHANGELOG.md) · [`CONTRIBUTING.md`](./CONTRIBUTING.md) · [`SECURITY.md`](./SECURITY.md)
+更多文档：[`docs/ports.md`](./docs/ports.md) · [`docs/adding-a-planning-mode.md`](./docs/adding-a-planning-mode.md) · [`docs/qa-verifiers.md`](./docs/qa-verifiers.md) · [`docs/director-work-orders.md`](./docs/director-work-orders.md) · [`CHANGELOG.md`](./CHANGELOG.md) · [`CONTRIBUTING.md`](./CONTRIBUTING.md) · [`SECURITY.md`](./SECURITY.md)
 
 ---
 

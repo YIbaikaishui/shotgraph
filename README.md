@@ -293,6 +293,59 @@ Local repairs stay in the same attempt: `recordNodeRetries(payload, attempt, pla
 
 ---
 
+## Director work orders — who checked the shot, and what really reruns
+
+The rerun planner answers *what may I reuse?*. It cannot answer *who looked at this shot, at which
+revision, and was there anything to look at?* — the part of a short drama that fails in the seams: the
+character takes her glasses off in shot 5, the model puts them back on in shot 12, a shot is rewritten
+after it was approved, an interrupted render either pays for finished shots twice or ships half a cut.
+
+```ts
+import { buildDirectorRerun, createDirectorSession, planDirectorShoot } from 'shotgraph'
+
+const plan = planDirectorShoot({
+  workflowId: stored.id,
+  scenes: [{ id: 'S1', shotIds: ['video-shot-1', /* … */ 'video-shot-5'] }, /* S2..S4 */],
+  continuity: [
+    { shotId: 'video-shot-5', feature: 'glasses', state: 'off' },
+    { shotId: 'video-shot-18', feature: 'glasses', state: 'on' },
+  ],
+})
+
+// Inject the specialists you actually run: a scene agent, a continuity agent, a performance agent.
+const session = createDirectorSession(plan, { reviewers })
+await session.review(['continuity-glasses-after-video-shot-5'], evidence)
+
+const { plan: rerun, settled, awaitingReviewShots } = buildDirectorRerun({
+  plan, state: session.state, payload: stored.payload, attempt: recordedAttempt,
+})
+```
+
+- **Work, not a resident agent.** `planDirectorShoot` derives 4 scene reviews, one review per continuity
+  span (shots 6..17 must keep `glasses: off`) and one performance beat per state change — 8 orders for
+  20 shots. Task ids are stable, so a plan stored last week still matches the session that resumes it.
+- **Three verdicts, and only three.** `approved` (artifact shows it is right), `reshoot` (a problem was
+  confirmed *in the artifact*), `reinspect` (cannot judge yet). `artifacts: []` forces `reinspect` even if
+  the agent said `approved`, a declared observation (`glasses:on`) that contradicts the expectation forces
+  `reshoot`, and a result must be signed by the reviewer it came from.
+- **Resume never re-dispatches.** `dispatch` returns `task#1` and replays the same id after a restart;
+  `redispatch` is the explicit way to get a second order. `serialize()` / `resumeDirectorSession()` round
+  trip through JSON and validate the plan, workflow id and follow-ups.
+- **Approvals belong to a revision.** `applyShotRevision('video-shot-3', 2)` drops shot 3's approval and
+  leaves the other 19 untouched; a review dispatched before an edit approves the old revision, not the new one.
+  `reopen('video-shot-12')` creates narrowed follow-up orders for the completed reviews that covered it.
+- **One confirmed re-shoot, minimal spend.** The glasses case plans `rerun: [video-shot-12, compose-final]`
+  with `reuse: 20` nodes; after the retake is reviewed it is `rerun: []`, `settled: true`, 20/20 approved.
+  A shot whose review has no artifact is **not** approved and **not** scheduled for generation — it lands in
+  `awaitingReviewShots` and keeps `settled: false`, where a host that gates on QA alone would have shipped it.
+
+The report handed to `planWorkflowRerun` is director-sourced (`rules: []`, `director-reshoot-*` codes, the
+reviewer named in the message); it is not a `verifyStoryboardWorkflow` verdict and no model is claimed to have
+watched the footage. Run it offline: `npx tsx examples/director-shoot.ts`. Full reference:
+[`docs/director-work-orders.md`](./docs/director-work-orders.md).
+
+---
+
 ## Offline demo
 
 ```bash
@@ -626,18 +679,20 @@ src/
   shared/             materializer, reference tokens, prompt options, zod schemas, helpers
   agent/              multi-agent orchestrator (LangGraph react agents) + prompt helpers
   qa/                 verifyStoryboardWorkflow · runQaReworkLoop · planWorkflowRerun · nodeFingerprint
+  director/           planDirectorShoot · DirectorSession · buildDirectorRerun (review work orders + re-shoot decisions)
 examples/
   demo.ts             offline 4-path demo (npm run demo)
   quickstart.ts       compile-checked 30-second quickstart
   qa-only.ts          shotgraph/qa CI gate over stored workflows (exit 0/1/2); static by default, --attempts gates recorded history
   replay-shot.ts      offline replay planner: reuse vs rerun for one stored workflow + attempt (exit 0/1/2)
+  director-shoot.ts   offline 20-shot director demo: 8 work orders, resume without re-dispatch, glasses continuity re-shoot, zero reruns after the retake
 scripts/
   demo.mjs            fast launcher: esbuild-bundles examples/demo.ts once, then runs it with Node
-tests/                Vitest suites (unit, state machine, QA, qa entry, e2e demo)
-docs/                 ports.md · adding-a-planning-mode.md · qa-verifiers.md
+tests/                Vitest suites (unit, state machine, QA, qa entry, director, e2e demo)
+docs/                 ports.md · adding-a-planning-mode.md · qa-verifiers.md · director-work-orders.md
 ```
 
-More docs: [`docs/ports.md`](./docs/ports.md) · [`docs/adding-a-planning-mode.md`](./docs/adding-a-planning-mode.md) · [`docs/qa-verifiers.md`](./docs/qa-verifiers.md) · [`CHANGELOG.md`](./CHANGELOG.md) · [`CONTRIBUTING.md`](./CONTRIBUTING.md) · [`SECURITY.md`](./SECURITY.md)
+More docs: [`docs/ports.md`](./docs/ports.md) · [`docs/adding-a-planning-mode.md`](./docs/adding-a-planning-mode.md) · [`docs/qa-verifiers.md`](./docs/qa-verifiers.md) · [`docs/director-work-orders.md`](./docs/director-work-orders.md) · [`CHANGELOG.md`](./CHANGELOG.md) · [`CONTRIBUTING.md`](./CONTRIBUTING.md) · [`SECURITY.md`](./SECURITY.md)
 
 ---
 

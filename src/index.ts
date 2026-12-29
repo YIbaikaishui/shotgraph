@@ -22,6 +22,9 @@ export type {
 // Deterministic QA gate + bounded rework loop
 export * from './qa/index'
 
+// Director work orders: review planning, injectable specialist agents, resume-safe progress
+export * from './director/index'
+
 // Runner facade + LangGraph state machines
 export { createShotgraphRunner } from './runner/index'
 export { buildCreateGraph } from './runner/create-graph'

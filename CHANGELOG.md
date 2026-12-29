@@ -4,6 +4,29 @@ All notable changes to `shotgraph` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Director work orders** — `planDirectorShoot` turns scenes plus continuity changes into review
+  work orders (one scene review per scene, one continuity review per span between two state changes,
+  one performance review per beat) with stable task ids; `DirectorSession` dispatches them
+  idempotently (`<taskId>#1`, replayed on resume), records signed verdicts, keeps `approvedRevision`
+  per shot, and re-opens only the shots a retake or edit touched; `buildDirectorRerun` converts
+  confirmed re-shoots into node-attributed findings and reuses `planWorkflowRerun`. Verdicts are
+  evidence-gated: no artifact means `reinspect` (never `approved`, never a regeneration), a declared
+  observation contradicting the expectation forces `reshoot`, and an approval belongs to the revision
+  the task was dispatched for. Exported from the package root, no new dependency.
+- `examples/director-shoot.ts` — offline 20-shot / 4-scene demo: 8 work orders, an interrupted run
+  resumed without re-dispatching, the glasses continuity case (shot 5 off, shot 18 on, only shot 12
+  wrong) planned as `rerun: [video-shot-12, compose-final]` with 20 reusable nodes, and a retake that
+  re-plans to zero reruns. No model call, no network, nothing written.
+- `tests/director-plan.test.ts`, `tests/director-session.test.ts`, `tests/director-rerun.test.ts`
+  (37 tests) covering the 20-shot plan, dispatch/resume idempotency, the evidence gate, revision-scoped
+  approvals, re-review orders and the glasses acceptance case end to end.
+- `docs/director-work-orders.md`, plus bilingual README sections describing work orders, the three
+  verdicts, resume and revision rules, and the rerun bridge.
+
 ## [0.2.0] — 2026-12-28
 
 Adds a standalone `shotgraph/qa` entry so the QA gate and rework loop can be embedded without the orchestration stack. The root entry keeps every export it had in `0.1.0`; `verifyStoryboardWorkflow`, `runQaReworkLoop`, `QA_RULES`, `DEFAULT_QA_OPTIONS` and `DEFAULT_QA_REWORK_MAX_ROUNDS` from `shotgraph/qa` are the same bindings as from `shotgraph`.
