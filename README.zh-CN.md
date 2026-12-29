@@ -22,6 +22,7 @@ Shotgraph 把一个故事想法（或一段参考视频）变成一张**经过�
 - **物化（Materialization）** —— 确定性地把 beats + shots + characters 转成 `image` / `video` / `audio` / `compose` 节点与边，包括角色三视图角色卡，以及**与 `image_urls` 严格同序的 `@图片N角色名` 提示词 token**。
 - **失败卫生** —— 工作流持久化后若启动失败，自动删除刚创建的草稿，不留僵尸记录。
 - **质量门禁** —— `verifyStoryboardWorkflow()` 把过去只写在提示词里的五条 QA 硬指标变成确定性代码；`runQaReworkLoop()` 在硬上限 `maxRounds` 内驱动"验证 → 返工"迭代。
+- **重跑规划** —— `planWorkflowRerun()` 把调用方提供的尝试记录与当前图对比（输入指纹、上游产物 URL、compose 顺序、QA 错误），在付费生成之前告诉宿主哪些节点可复用、哪些必须重跑。离线回放：`npx tsx examples/replay-shot.ts tmp/demo`。
 
 运行时依赖只有 `@langchain/core`、`@langchain/langgraph`、`@langchain/langgraph-checkpoint` 和 `zod`。没有厂商 SDK、没有数据库驱动、没有 ffmpeg 绑定，库内部也不发起任何网络请求。
 
@@ -282,6 +283,14 @@ const result = await runQaReworkLoop({
 })
 ```
 
+**重跑规划器：** `planWorkflowRerun(payload, attempt, report?, { reusePolicy })`（从 `shotgraph/qa` 或包根导出）把调用方提供的尝试记录（`runId`、`workflowId`、`nodes[id].fingerprint` 与已记录产物）与当前图对比，返回 `{ valid, blockers, rerun[], reuse[], blocked[], skipped[], nodes[], counts }`。缺失的历史记录绝不会用新配置回填；工作流 id 不一致时拒绝复用；输入变化、上游产物 URL 被替换、compose 输入顺序变化都会让所有下游失效；悬空引用与依赖环会被显式 `blocked`。`reusePolicy: 'never'` 强制所有可执行节点重跑。复用只是成本决策，不保证产物可达或与新生成完全一致。完整原因码表与示例见 [`docs/qa-verifiers.md`](./docs/qa-verifiers.md#rerun-planning-planworkflowrerun-and-nodefingerprint)。
+
+```bash
+npx tsx examples/replay-shot.ts tmp/demo   # 复用 9 个 · 重跑 video-shot-5 + compose-final · valid: true
+```
+
+局部返工留在同一次尝试里：`recordNodeRetries(payload, attempt, plan.rerun, runtime)` 只按本次尝试自己的 `attemptNumber` 记录被重跑的节点，`carryForwardAttempt(attempt, applied)` 原样保留所有未动节点的已记录证据（拒绝不同的 `attemptNumber`）。demo 在修复 `video-shot-5` + `compose-final` 后重新规划得到 `valid: true`、`reuse 11`、`rerun 0`；`report.json` 以 `rework.repairedAttempt` 与 `rework.postReworkPlan` 暴露该结果。
+
 ---
 
 ## 离线 Demo
@@ -312,7 +321,8 @@ Shotgraph v0.2.0 — offline demo (no API keys, no network)
 | `<mode>.plan.json` | 经 `shortDramaPlanResultSchema` 校验的 `ShortDramaPlanResult`（original、reference_video、video_inspired） |
 | `<mode>.workflow.json` | 经 `storedWorkflowSchema` 校验的 `StoredWorkflow` —— 完整节点图 |
 | `<mode>.qa.json` | 经 `qaReportSchema` 校验的 `QaReport` |
-| `report.json` | 跨模式汇总、返工轮次与文件清单 |
+| `original.attempt.json` | 记录失败的那次 `video-shot-5` 尝试：逐节点状态、产物 URL、`fingerprint` 与解析后的 `inputs` —— `planWorkflowRerun` / `examples/replay-shot.ts` 的证据 |
+| `report.json` | 跨模式汇总、返工轮次、返工后的证据与零重跑计划（`rework.repairedAttempt`、`rework.postReworkPlan`）与文件清单 |
 | `storyboard-preview.html` | 自包含预览：带内联 SVG 占位帧的分镜卡片、节点拓扑 SVG 与边列表、角色 / `@图片N` token、QA 报告、返工时间线。无脚本、无外部请求。 |
 
 返工演示会故意把原创工作流 runtime 里的 `video-shot-5` 弄坏：第 0 轮报出 `video-output-missing`、`runtime-status-failed` 和 `compose-input-not-ready`（40 分）；返工回调只重生成被点名的节点并重新合成；第 1 轮以 100 分通过。
@@ -543,7 +553,7 @@ if (!report.passed) process.exitCode = 1
 门禁是纯函数，只要 payload 在手上就能接：
 
 1. **执行器写回节点结果之后** —— 收集 `Record<nodeId, QaNodeRuntime>`（每个节点 `{ status, outputUrl }`），调用 `verifyStoryboardWorkflow({ ...payload, runtime: evidence })`。规则 1、2 与规则 5 的运行时部分随之生效；没有 `runtime` 时它们作为 skipped 警告，静态规则照常打分。
-2. **作为发布门禁** —— 把 `storedWorkflow.payload` 与导出物一起留存，在 CI 每次构建时重新验证，`report.passed === false` 就让任务失败。[`examples/qa-only.ts`](./examples/qa-only.ts) 是一个完整的小版本：`npm run demo` 之后执行 `npx tsx examples/qa-only.ts tmp/demo`；退出码 0 = 全部通过，1 = 有工作流未过门禁，2 = 找不到产物。无额外依赖。
+2. **作为发布门禁** —— 把 `storedWorkflow.payload` 与导出物一起留存，在 CI 每次构建时重新验证，`report.passed === false` 就让任务失败。[`examples/qa-only.ts`](./examples/qa-only.ts) 是一个完整的小版本：`npm run demo` 之后执行 `npx tsx examples/qa-only.ts tmp/demo`；退出码 0 = 全部通过，1 = 有工作流未过门禁，2 = 找不到产物。无额外依赖。默认只对已存工作流做**静态**校验，不读取任何尝试历史，所以返工循环留下的失败历史文件不会把门禁变红。加 `--attempts`（`npx tsx examples/qa-only.ts tmp/demo --attempts`）才会用同目录的 `<mode>.attempt.json` 作为 `runtime` 评估规则 1、2 与规则 5 的运行时部分；此时记录中的失败节点会让门禁失败（退出码 1），存在却无法解析的尝试文件会报 `unreadable attempt evidence`，不会被静默跳过。
 3. **围绕自己的渲染器做返工循环** —— 传入 `verify` 与 `rework(candidate, report)`，只重跑 `report.issues` 点名的节点；`runQaReworkLoop` 在首次通过时停止，且不会超过 `maxRounds`。
 
 如果你已经在用 Runner，则什么都不用改：`shotgraph` 根入口包含同样的 QA 函数，[快速开始](#30-秒快速开始)已经直接从根入口调用 `verifyStoryboardWorkflow`。
@@ -613,11 +623,12 @@ src/
   video-inspired/     抽帧、角色抽取、肖像抽取、新故事规划
   shared/             物化器、参考 token、提示词选项、zod schema、工具函数
   agent/              多 Agent 编排器（LangGraph react agents）与提示词辅助
-  qa/                 verifyStoryboardWorkflow · runQaReworkLoop（shotgraph/qa 入口）
+  qa/                 verifyStoryboardWorkflow · runQaReworkLoop · planWorkflowRerun · nodeFingerprint（shotgraph/qa 入口）
 examples/
   demo.ts             离线四路径 Demo（npm run demo）
   quickstart.ts       通过类型检查的 30 秒快速开始
-  qa-only.ts          shotgraph/qa 的 CI 门禁：读取已存工作流，退出码 0/1/2
+  qa-only.ts          shotgraph/qa 的 CI 门禁：读取已存工作流，退出码 0/1/2；默认静态，加 --attempts 才按尝试历史判定
+  replay-shot.ts      离线回放规划器：对一个已存工作流 + 尝试记录给出复用 / 重跑清单（退出码 0/1/2）
 scripts/
   demo.mjs            快速启动器：用 esbuild 预打包一次 examples/demo.ts，再由 Node 直接运行
 tests/                Vitest 测试套件（单测、状态机、QA、qa 入口、端到端 Demo）

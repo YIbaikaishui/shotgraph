@@ -10,6 +10,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { runDemo, type DemoReport } from '../examples/demo'
 import {
   materializeAiShortStoryboard,
+  nodeFingerprint,
+  planWorkflowRerun,
   qaReportSchema,
   shortDramaPlanResultSchema,
   storedWorkflowSchema,
@@ -185,11 +187,97 @@ describe('offline demo — bounded rework loop', () => {
     expect(round1?.report.score).toBe(100)
     expect(rework.result.final.runtime['video-shot-5']).toEqual({
       status: 'succeeded',
-      outputUrl: expect.stringMatching(/^mock:\/\/clips\/[0-9a-f]{8}\/0-10000\.mp4$/),
+      outputUrl: expect.stringMatching(/^mock:\/\/clips\/[0-9a-f]{8}\/0-10000\.mp4\?run=attempt-1$/),
     })
-    expect(rework.result.final.runtime['compose-final']?.outputUrl).toBe('mock://exports/compose-final-rework.mp4')
+    expect(rework.result.final.runtime['compose-final']?.outputUrl).toBe('mock://exports/compose-final-attempt-1.mp4')
     // The healthy original runtime used by the other paths was never mutated.
     expect(report.modes[0]?.runtime['video-shot-5']?.status).toBe('succeeded')
+    expect(report.modes[0]?.runtime['video-shot-5']?.outputUrl).toBe(rework.result.final.runtime['video-shot-5']?.outputUrl)
+  })
+
+  it('规划器驱动返工：只重跑 plan.rerun 指出的节点，复用其余成功节点', () => {
+    const rework = report.rework
+    // The failed attempt recorded five healthy shots whose inputs are unchanged, so only the
+    // failed shot and the compose that consumes it are planned to rerun.
+    expect(rework.plannedReruns).toEqual([['video-shot-5', 'compose-final']])
+    expect(rework.attempt.runId).toBe('run-original-0001')
+    expect(rework.attempt.workflowId).toBe('wf-0001')
+    expect(rework.attempt.attemptNumber).toBe(1)
+    expect(rework.attempt.nodes['video-shot-5']).toMatchObject({ status: 'failed', error: 'mock render timeout' })
+    expect(rework.attempt.nodes['video-shot-5']?.fingerprint).toMatch(/^[0-9a-f]{64}$/)
+    for (const card of ['charcard-1', 'charcard-2', 'charcard-3', 'ai-short-primary-image']) {
+      expect(rework.attempt.nodes[card]?.status).toBe('succeeded')
+      expect(rework.attempt.nodes[card]?.fingerprint).toMatch(/^[0-9a-f]{64}$/)
+    }
+    // The rework result only replaced the planned nodes; the re-run shot and export received new
+    // attempt-1 artifact references while the four image cards kept their original recorded URLs
+    // (they were not regenerated).
+    const finalRuntime = rework.result.final.runtime
+    expect(finalRuntime['video-shot-5']?.status).toBe('succeeded')
+    expect(finalRuntime['video-shot-5']?.outputUrl).toBe(report.modes[0]?.runtime['video-shot-5']?.outputUrl)
+    expect(finalRuntime['compose-final']?.status).toBe('succeeded')
+    for (const card of ['charcard-1', 'charcard-2', 'charcard-3', 'ai-short-primary-image']) {
+      expect(finalRuntime[card]?.outputUrl).toBe(report.modes[0]?.runtime[card]?.outputUrl)
+    }
+  })
+
+  it('修复第5镜与合成后：同一尝试原地续记（attemptNumber 不变），未改节点原样保留', () => {
+    const rework = report.rework
+    const before = rework.attempt
+    const after = rework.repairedAttempt
+    // Same workflow attempt: runId and attemptNumber are not bumped by a local retry.
+    expect(after.runId).toBe(before.runId)
+    expect(after.workflowId).toBe(before.workflowId)
+    expect(after.attemptNumber).toBe(1)
+    // The 9 unchanged nodes keep the exact recorded evidence (same object, same fingerprint, same URL).
+    const unchanged = ['charcard-1', 'charcard-2', 'charcard-3', 'ai-short-primary-image', 'video-shot-1', 'video-shot-2', 'video-shot-3', 'video-shot-4', 'video-shot-6']
+    for (const nodeId of unchanged) {
+      expect(after.nodes[nodeId], nodeId).toBe(before.nodes[nodeId])
+      expect(after.nodes[nodeId]?.fingerprint).toBe(before.nodes[nodeId]?.fingerprint)
+    }
+    // Only the two rerun nodes carry new succeeded evidence.
+    for (const nodeId of ['video-shot-5', 'compose-final']) {
+      expect(before.nodes[nodeId]).not.toBe(after.nodes[nodeId])
+      expect(after.nodes[nodeId]?.status).toBe('succeeded')
+      expect(after.nodes[nodeId]?.fingerprint).toMatch(/^[0-9a-f]{64}$/)
+      expect(after.nodes[nodeId]?.fingerprint).toBe(rework.result.final.runtime[nodeId] ? nodeFingerprint({ ...report.modes[0]!.stored.payload, id: 'wf-0001' }, nodeId, 1) : undefined)
+    }
+    expect(before.nodes['video-shot-5']?.status).toBe('failed')
+    // Compose recorded the new concat slot for the repaired shot, and the card slots as before.
+    expect(after.nodes['compose-final']?.inputs?.['inputNodeIds[4]']).toBe(rework.result.final.runtime['video-shot-5']?.outputUrl)
+    expect(after.nodes['compose-final']?.inputs?.['inputNodeIds[0]']).toBe(rework.result.final.runtime['video-shot-1']?.outputUrl)
+  })
+
+  it('修复完成后零改动再规划：有效的计划、0 重跑、11 复用（含 9 个未改节点）', () => {
+    const plan = report.rework.postReworkPlan
+    expect(plan.valid).toBe(true)
+    expect(plan.blockers).toEqual([])
+    expect(plan.blocked).toEqual([])
+    expect(plan.rerun).toEqual([])
+    expect(plan.counts).toEqual({ nodes: 11, rerun: 0, reuse: 11, blocked: 0, skipped: 0 })
+    expect(plan.reuse).toEqual([
+      'charcard-1', 'charcard-2', 'charcard-3', 'ai-short-primary-image',
+      'video-shot-1', 'video-shot-2', 'video-shot-3', 'video-shot-4', 'video-shot-5', 'video-shot-6',
+      'compose-final',
+    ])
+    expect(plan.reuse.filter((id) => id !== 'video-shot-5' && id !== 'compose-final')).toHaveLength(9)
+    for (const node of plan.nodes) {
+      expect(node.action, node.nodeId).toBe('reuse')
+      expect(node.reasons, node.nodeId).toEqual([])
+    }
+    // Planning is deterministic: the same inputs give the same zero-rerun plan again.
+    const again = planWorkflowRerun(
+      { ...report.modes[0]!.stored.payload, id: 'wf-0001' },
+      report.rework.repairedAttempt,
+      report.rework.result.finalReport,
+    )
+    expect(again).toEqual(plan)
+    // A real edit after the repair still invalidates only shot 2 and the compose that consumes it.
+    const edited = structuredClone(report.modes[0]!.stored.payload)
+    edited.nodes.find((node) => node.id === 'video-shot-2')!.config.prompt = 'A changed prompt for shot two after the repair.'
+    const afterEdit = planWorkflowRerun({ ...edited, id: 'wf-0001' }, report.rework.repairedAttempt, report.rework.result.finalReport)
+    expect(afterEdit.rerun).toEqual(['video-shot-2', 'compose-final'])
+    expect(afterEdit.reuse).toHaveLength(9)
   })
 
   it('runDemo 自身在 5 秒内完成', () => {
@@ -211,6 +299,7 @@ describe('offline demo — artifacts on disk', () => {
     'video_inspired.qa.json',
     'reference_fixed.workflow.json',
     'reference_fixed.qa.json',
+    'original.attempt.json',
     'report.json',
     'storyboard-preview.html',
   ]
@@ -252,7 +341,16 @@ describe('offline demo — artifacts on disk', () => {
       version: string
       offline: boolean
       modes: Array<Record<string, unknown>>
-      rework: { passed: boolean; stoppedReason: string; reworkAttempts: number; rounds: Array<Record<string, unknown>> }
+      rework: {
+        passed: boolean
+        stoppedReason: string
+        reworkAttempts: number
+        plannedReruns: string[][]
+        attemptFile: string
+        repairedAttempt: Record<string, unknown>
+        postReworkPlan: Record<string, unknown>
+        rounds: Array<Record<string, unknown>>
+      }
       files: string[]
     }
     expect(summary.package).toBe('shotgraph')
@@ -268,6 +366,15 @@ describe('offline demo — artifacts on disk', () => {
     expect(summary.rework.rounds).toHaveLength(2)
     expect(summary.rework.rounds[0]).toMatchObject({ round: 0, passed: false, score: 40, errors: 3, reworkTriggered: true })
     expect(summary.rework.rounds[1]).toMatchObject({ round: 1, passed: true, score: 100, errors: 0, reworkTriggered: false })
+    expect(summary.rework.plannedReruns).toEqual([['video-shot-5', 'compose-final']])
+    expect(summary.rework.attemptFile).toBe('original.attempt.json')
+    expect(summary.rework.repairedAttempt).toEqual({
+      runId: 'run-original-0001',
+      workflowId: 'wf-0001',
+      attemptNumber: 1,
+      rerunNodes: ['video-shot-5', 'compose-final'],
+    })
+    expect(summary.rework.postReworkPlan).toMatchObject({ valid: true, reuseCount: 11, rerunCount: 0, rerun: [] })
     expect([...summary.files].sort()).toEqual([...expectedFiles].sort())
   })
 

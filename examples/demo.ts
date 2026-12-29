@@ -15,7 +15,8 @@
  *   tmp/demo/<mode>.plan.json         schema-validated plan result (when the path plans)
  *   tmp/demo/<mode>.workflow.json     schema-validated stored workflow graph
  *   tmp/demo/<mode>.qa.json           schema-validated QA report
- *   tmp/demo/report.json              cross-mode summary
+ *   tmp/demo/original.attempt.json    recorded failed attempt (video-shot-5) for replay planning
+ *   tmp/demo/report.json              cross-mode summary (incl. post-rework attempt + zero-rerun plan)
  *   tmp/demo/storyboard-preview.html  self-contained storyboard + topology + QA report
  *
  * Run with: npm run demo
@@ -28,13 +29,20 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   createShotgraphRunner,
   formatMs,
+  carryForwardAttempt,
+  planWorkflowRerun,
   qaReportSchema,
+  recordNodeRetries,
+  recordNodeRetry,
+  resolveRecordedInputs,
   runQaReworkLoop,
   shortDramaPlanResultSchema,
   storedWorkflowSchema,
   verifyStoryboardWorkflow,
   type MediaPort,
+  type QaAttempt,
   type QaNodeRuntime,
+  type QaRerunPlan,
   type QaReport,
   type QaReworkLoopResult,
   type ShortDramaCreateInput,
@@ -75,6 +83,8 @@ export interface QaCandidate {
   runtime: Record<string, QaNodeRuntime>
 }
 
+const EXECUTABLE_TYPES = new Set(['image', 'video', 'audio', 'compose'])
+
 export interface DemoPathResult {
   mode: DemoMode
   label: string
@@ -94,6 +104,18 @@ export interface DemoReworkSummary {
   injectedDefect: string
   maxRounds: number
   result: QaReworkLoopResult<QaCandidate>
+  /** Nodes the planner selected for each rework round (the host executed only these). */
+  plannedReruns: string[][]
+  /** The recorded failed attempt (attempt 1, original video-shot-5 failed; also written as *.attempt.json). */
+  attempt: QaAttempt
+  /**
+   * The same attempt (attemptNumber 1) after the host executed the planned reruns in place:
+   * untouched nodes keep their recorded fingerprint/artifact/inputs verbatim, the rerun nodes
+   * (video-shot-5, compose-final) carry their new succeeded evidence.
+   */
+  repairedAttempt: QaAttempt
+  /** Re-planning the unchanged workflow against `repairedAttempt` with the passing QA report. */
+  postReworkPlan: QaRerunPlan
 }
 
 export interface DemoReport {
@@ -121,7 +143,20 @@ export async function simulateExecution(
   payload: WorkflowCreatePayload,
   media: MediaPort,
 ): Promise<Record<string, QaNodeRuntime>> {
+  return simulateAttempt(payload, media, 1)
+}
+
+/**
+ * Deterministic attempt simulator. The same artifact URLs it returns are what the rework loop
+ * records as evidence; there is no clock or randomness, so re-running it is reproducible offline.
+ */
+export async function simulateAttempt(
+  payload: WorkflowCreatePayload,
+  media: MediaPort,
+  attemptNumber: number,
+): Promise<Record<string, QaNodeRuntime>> {
   const runtime: Record<string, QaNodeRuntime> = {}
+  const runSuffix = `attempt-${attemptNumber}`
 
   for (const node of payload.nodes) {
     if (node.type === 'video') {
@@ -132,16 +167,16 @@ export async function simulateExecution(
       ])
       runtime[node.id] = {
         status: 'succeeded',
-        outputUrl: clip?.clipUrl ?? `mock://clips/${node.id}.mp4`,
+        outputUrl: `${clip?.clipUrl ?? `mock://clips/${node.id}.mp4`}?run=${runSuffix}`,
       }
     } else if (node.type === 'image') {
       const [frame] = await media.extractFrameAtTimestamps(`mock://render/${node.id}`, [0])
       runtime[node.id] = {
         status: 'succeeded',
-        outputUrl: frame ?? `mock://images/${node.id}.svg`,
+        outputUrl: `${frame ?? `mock://images/${node.id}.svg`}?run=${runSuffix}`,
       }
     } else if (node.type === 'audio') {
-      const audioUrl = `mock://audio/${node.id}.mp3`
+      const audioUrl = `mock://audio/${node.id}.mp3?run=${runSuffix}`
       runtime[node.id] = {
         status: 'succeeded',
         outputUrl: audioUrl,
@@ -150,12 +185,38 @@ export async function simulateExecution(
     } else if (node.type === 'compose') {
       runtime[node.id] = {
         status: 'succeeded',
-        outputUrl: `mock://exports/${node.id}.mp4`,
+        outputUrl: `mock://exports/${node.id}-${runSuffix}.mp4`,
       }
     }
   }
 
   return runtime
+}
+
+export { carryForwardAttempt }
+
+/**
+ * Records a first execution of the whole workflow as an attempt: every node is recorded with
+ * `recordNodeRetry` at this attempt number, and each node's resolved `inputs` are read back
+ * from the recorded runtime itself.
+ */
+function recordFullAttempt(
+  payload: WorkflowCreatePayload,
+  workflowId: string,
+  attemptNumber: number,
+  runId: string,
+  runtime: Record<string, QaNodeRuntime>,
+): QaAttempt {
+  const payloadWithId = { ...payload, id: workflowId }
+  const nodes: QaAttempt['nodes'] = {}
+  for (const [nodeId, entry] of Object.entries(runtime)) {
+    nodes[nodeId] = recordNodeRetry(payloadWithId, { nodeId, attemptNumber, runtime: entry }).evidence
+  }
+  const inputs = resolveRecordedInputs(payloadWithId, nodes)
+  for (const nodeId of Object.keys(nodes)) {
+    if (inputs[nodeId]) nodes[nodeId] = { ...nodes[nodeId]!, inputs: inputs[nodeId] }
+  }
+  return { runId, workflowId, attemptNumber, nodes }
 }
 
 function buildInputFromPlan(
@@ -312,46 +373,68 @@ export async function runDemo(options: RunDemoOptions = {}): Promise<DemoReport>
     }
   }
 
-  // Bounded rework loop: inject a failed shot into the original workflow's runtime, let QA catch
-  // it (missing output + failed status + compose input not ready), repair it, and prove QA passes
-  // on the next round.
   const videosInOriginal = original.stored.payload.nodes.filter((node) => node.type === 'video')
   const doomedNode = videosInOriginal.at(-2) ?? videosInOriginal[0]
   if (!doomedNode) {
     throw new Error('Original workflow has no video node to break')
   }
   const injectedDefect = `video node ${doomedNode.id} is marked failed and has no output`
+  // First hand-off evidence: the host records every node's successful outputs plus the
+  // fingerprint of the inputs that produced them — before the defect is injected and before any
+  // prompt is edited. This record is what the replay planner later compares against; it is never
+  // reconstructed from new config.
+  const originalEvidence = await simulateAttempt(original.stored.payload, media, 1)
+  const failedRuntime: Record<string, QaNodeRuntime> = {
+    ...originalEvidence,
+    [doomedNode.id]: { status: 'failed', error: 'mock render timeout' },
+  }
+  const failedAttempt = recordFullAttempt(original.stored.payload, original.stored.id, 1, 'run-original-0001', failedRuntime)
+
+  // Bounded rework loop: inject the failed shot into the original workflow's runtime, let QA
+  // catch it (missing output + failed status + compose input not ready), repair it, and prove QA
+  // passes on the next round. The rework callback is the host: it asks the planner which nodes
+  // need to run again instead of using a canned list, then executes only plan.rerun and writes
+  // back new evidence for those nodes only.
   const brokenRuntime: Record<string, QaNodeRuntime> = {
     ...original.runtime,
     [doomedNode.id]: { status: 'failed', error: 'mock render timeout' },
   }
   const maxRounds = 2
+  const plannedReruns: string[][] = []
+  // The working record the planner is asked about. It starts as the recorded failed attempt and
+  // is replaced in place by `carryForwardAttempt` each time the host applies a plan.
+  let attempt: QaAttempt = failedAttempt
 
   const reworkResult = await runQaReworkLoop<QaCandidate>({
     initial: { payload: original.stored.payload, runtime: brokenRuntime },
     maxRounds,
     verify: (candidate) => verifyStoryboardWorkflow({ ...candidate.payload, runtime: candidate.runtime }),
     rework: async (candidate, report) => {
-      const nextRuntime: Record<string, QaNodeRuntime> = { ...candidate.runtime }
-      const flaggedNodeIds = new Set(
-        report.issues.map((issue) => issue.nodeId).filter((id): id is string => Boolean(id)),
+      // The host asks the planner which nodes must run again instead of using a canned list.
+      const plan = planWorkflowRerun(
+        { ...candidate.payload, id: original.stored.id },
+        attempt,
+        report,
       )
-      for (const node of candidate.payload.nodes) {
-        if (node.type === 'video' && flaggedNodeIds.has(node.id)) {
-          const durationMs = Math.max(1, Math.round((node.config.duration ?? 5) * 1000))
-          const source = `mock://render/rework/${node.id}`
-          const [clip] = await media.clipSegments(source, [
-            { sourceVideoUrl: source, startMs: 0, endMs: durationMs },
-          ])
-          nextRuntime[node.id] = {
-            status: 'succeeded',
-            outputUrl: clip?.clipUrl ?? `mock://clips/${node.id}.mp4`,
-          }
-        }
-        if (node.type === 'compose') {
-          nextRuntime[node.id] = { status: 'succeeded', outputUrl: `mock://exports/${node.id}-rework.mp4` }
+      if (!plan.valid || plan.blocked.length > 0) {
+        throw new Error(`Rerun plan is blocked: ${plan.blockers.map((entry) => entry.code).join('; ')}`)
+      }
+      plannedReruns.push(plan.rerun)
+      // The host executes only plan.rerun. This is an in-place retry of attempt 1 (not a new
+      // workflow attempt): reused nodes keep their recorded runtime entries and URLs, and the
+      // re-executed nodes are recorded with this same attemptNumber and the artifacts they
+      // actually consumed. `carryForwardAttempt` keeps every untouched node's record verbatim.
+      const executed = await simulateAttempt(candidate.payload, media, attempt.attemptNumber ?? 1)
+      const nextRuntime: Record<string, QaNodeRuntime> = { ...candidate.runtime }
+      for (const nodeId of plan.rerun) {
+        nextRuntime[nodeId] = executed[nodeId] ?? {
+          status: 'succeeded',
+          outputUrl: `mock://exports/${nodeId}-rework-${plannedReruns.length}.mp4`,
         }
       }
+      const payloadWithId = { ...candidate.payload, id: original.stored.id }
+      const appliedRetry = recordNodeRetries(payloadWithId, attempt, plan.rerun, nextRuntime)
+      attempt = carryForwardAttempt(attempt, appliedRetry)
       return { ...candidate, runtime: nextRuntime }
     },
   })
@@ -359,12 +442,37 @@ export async function runDemo(options: RunDemoOptions = {}): Promise<DemoReport>
   if (!reworkResult.passed) {
     throw new Error(`Demo rework loop did not converge: ${reworkResult.stoppedReason}`)
   }
+  // Post-rework evidence: the same attempt after the host applied the plan. Only nodes the plan
+  // re-executed (and that the host actually recorded) contribute new evidence; nothing else is
+  // touched or backfilled.
+  const repairedAttempt = attempt
+  for (const node of original.stored.payload.nodes) {
+    if (!EXECUTABLE_TYPES.has(node.type)) continue
+    const entry = repairedAttempt.nodes[node.id]
+    if (!entry) {
+      throw new Error(`Repaired attempt evidence is missing node ${node.id}`)
+    }
+    if (entry.status !== 'succeeded') {
+      throw new Error(`Repaired attempt evidence for node ${node.id} is not succeeded (${entry.status})`)
+    }
+  }
+  // Re-plan the repaired workflow with zero edits: the planner sees the passing report and the
+  // post-rework attempt. Unchanged nodes must be reused and nothing may rerun.
+  const postReworkPlan = planWorkflowRerun(
+    { ...original.stored.payload, id: original.stored.id },
+    repairedAttempt,
+    reworkResult.finalReport,
+  )
   const rework: DemoReworkSummary = {
     sourceMode: 'original',
     workflowId: original.stored.id,
     injectedDefect,
     maxRounds,
     result: reworkResult,
+    plannedReruns,
+    attempt: failedAttempt,
+    repairedAttempt,
+    postReworkPlan,
   }
 
   const files: Record<string, string> = {}
@@ -405,6 +513,10 @@ export async function runDemo(options: RunDemoOptions = {}): Promise<DemoReport>
     })
   }
 
+  // Recorded evidence for the original workflow's first attempt (failed video-shot-5). Written
+  // after the workflow/QA files, unchanged by later planning; replay-shot.ts reads it back offline.
+  await writeJson(`${rework.sourceMode}.attempt.json`, rework.attempt)
+
   const html = renderStoryboardPreviewHtml({
     packageVersion: DEMO_PACKAGE_VERSION,
     modes,
@@ -431,6 +543,21 @@ export async function runDemo(options: RunDemoOptions = {}): Promise<DemoReport>
       passed: reworkResult.passed,
       stoppedReason: reworkResult.stoppedReason,
       reworkAttempts: reworkResult.reworkAttempts,
+      plannedReruns: rework.plannedReruns,
+      attemptFile: `${rework.sourceMode}.attempt.json`,
+      repairedAttempt: {
+        runId: rework.repairedAttempt.runId,
+        workflowId: rework.repairedAttempt.workflowId,
+        attemptNumber: rework.repairedAttempt.attemptNumber,
+        rerunNodes: rework.plannedReruns.flat(),
+      },
+      postReworkPlan: {
+        valid: rework.postReworkPlan.valid,
+        reuseCount: rework.postReworkPlan.counts.reuse,
+        rerunCount: rework.postReworkPlan.counts.rerun,
+        reuse: rework.postReworkPlan.reuse,
+        rerun: rework.postReworkPlan.rerun,
+      },
       rounds: reworkResult.history.map((entry) => ({
         round: entry.round,
         passed: entry.report.passed,

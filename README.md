@@ -22,6 +22,7 @@ It is a **library**, not an app or a SaaS. You embed it in your backend/worker, 
 - **Materialization** — deterministic conversion of beats + shots + characters into `image` / `video` / `audio` / `compose` nodes and edges, including character turnaround cards and **`@图片N角色名` prompt tokens that stay strictly aligned with `image_urls`**.
 - **Failure hygiene** — if starting a persisted workflow fails, the created draft is cleaned up automatically.
 - **Quality gate** — `verifyStoryboardWorkflow()` turns the five QA rules that usually live only inside a prompt into deterministic code, and `runQaReworkLoop()` drives verify → repair iterations under a hard `maxRounds` cap.
+- **Rerun planning** — `planWorkflowRerun()` compares a caller-supplied attempt record against the current graph (input fingerprints, upstream artifact URLs, compose order, QA errors) and tells the host which nodes can be reused and which must rerun before paying for generation. Offline replay: `npx tsx examples/replay-shot.ts tmp/demo`.
 
 Runtime dependencies are only `@langchain/core`, `@langchain/langgraph`, `@langchain/langgraph-checkpoint` and `zod`. No vendor SDK, no database driver, no ffmpeg binding, no network calls inside the library.
 
@@ -282,6 +283,14 @@ const result = await runQaReworkLoop({
 })
 ```
 
+**Rerun planner:** `planWorkflowRerun(payload, attempt, report?, { reusePolicy })` (from `shotgraph/qa` or the root) compares a caller-supplied attempt record (`runId`, `workflowId`, `nodes[id].fingerprint`, recorded outputs) with the current graph and returns `{ valid, blockers, rerun[], reuse[], blocked[], skipped[], nodes[], counts }`. Missing history is never backfilled from the new config, a mismatched workflow id refuses reuse, changed inputs / replaced upstream artifacts / compose order changes invalidate every downstream consumer, and dangling references or dependency cycles are blocked explicitly. `reuse: 'never'` forces everything to rerun. Reuse is a cost decision, not a reachability or output-equality guarantee. Details and the full reason-code table: [`docs/qa-verifiers.md`](./docs/qa-verifiers.md#rerun-planning-planworkflowrerun-and-nodefingerprint).
+
+```bash
+npx tsx examples/replay-shot.ts tmp/demo   # reuse 9 · rerun video-shot-5 + compose-final · valid: true
+```
+
+Local repairs stay in the same attempt: `recordNodeRetries(payload, attempt, plan.rerun, runtime)` records only the rerun nodes at the attempt's own `attemptNumber`, and `carryForwardAttempt(attempt, applied)` keeps every untouched node's recorded evidence verbatim (refusing a different `attemptNumber`). Re-planning the demo after repairing `video-shot-5` + `compose-final` gives `valid: true`, `reuse 11`, `rerun 0`; `report.json` exposes this as `rework.repairedAttempt` and `rework.postReworkPlan`.
+
 ---
 
 ## Offline demo
@@ -312,7 +321,8 @@ Artifacts written to `tmp/demo/` (gitignored):
 | `<mode>.plan.json` | `ShortDramaPlanResult` validated with `shortDramaPlanResultSchema` (original, reference_video, video_inspired) |
 | `<mode>.workflow.json` | `StoredWorkflow` validated with `storedWorkflowSchema` — the full node graph |
 | `<mode>.qa.json` | `QaReport` validated with `qaReportSchema` |
-| `report.json` | Cross-mode summary, rework rounds and file list |
+| `original.attempt.json` | The recorded failed `video-shot-5` attempt: per-node status, artifact URL, `fingerprint` and resolved `inputs` — evidence for `planWorkflowRerun` / `examples/replay-shot.ts` |
+| `report.json` | Cross-mode summary, rework rounds, post-rework evidence + zero-rerun plan (`rework.repairedAttempt`, `rework.postReworkPlan`) and file list |
 | `storyboard-preview.html` | Self-contained preview: storyboard cards with inline SVG placeholder frames, node-topology SVG + edge list, character / `@图片N` tokens, QA report, and the rework timeline. No scripts, no external requests. |
 
 The rework demonstration deliberately breaks `video-shot-5` in the original workflow's runtime: round 0 reports `video-output-missing`, `runtime-status-failed` and `compose-input-not-ready` (score 40). The rework callback regenerates only the flagged node and re-composes; round 1 passes at 100.
@@ -545,7 +555,7 @@ Keep the two separate:
 The gate is a pure function over data, so it drops in wherever the payload already exists:
 
 1. **After your executor writes node results** — collect a `Record<nodeId, QaNodeRuntime>` (`{ status, outputUrl }` per node) and call `verifyStoryboardWorkflow({ ...payload, runtime: evidence })`. Rules 1, 2 and the runtime half of rule 5 then run; without `runtime` they are reported as skipped warnings and the static rules still score the graph.
-2. **As a release gate** — store `storedWorkflow.payload` next to the export, re-verify in CI on every build, and fail the job on `report.passed === false`. [`examples/qa-only.ts`](./examples/qa-only.ts) is a complete small version of this: `npx tsx examples/qa-only.ts tmp/demo` after `npm run demo`; exit code 0 = pass, 1 = a workflow failed the gate, 2 = no artifacts found. No extra dependencies.
+2. **As a release gate** — store `storedWorkflow.payload` next to the export, re-verify in CI on every build, and fail the job on `report.passed === false`. [`examples/qa-only.ts`](./examples/qa-only.ts) is a complete small version of this: `npx tsx examples/qa-only.ts tmp/demo` after `npm run demo`; exit code 0 = pass, 1 = a workflow failed the gate, 2 = no artifacts found. No extra dependencies. By default it verifies each stored workflow **statically** and never reads recorded attempt history, so a failed history file left by a rework loop cannot turn the gate red. Pass `--attempts` (`npx tsx examples/qa-only.ts tmp/demo --attempts`) to also evaluate rules 1, 2 and the runtime half of rule 5 against the sibling `<mode>.attempt.json`; a recorded failed node then fails the gate (exit 1), and an attempt file that exists but cannot be parsed is reported as `unreadable attempt evidence` instead of being skipped.
 3. **As a rework loop around your own renderer** — pass `verify` and a `rework(candidate, report)` that re-executes only the nodes named in `report.issues`; `runQaReworkLoop` stops on the first pass and never exceeds `maxRounds`.
 
 If you use the runner, nothing changes: `shotgraph` bundles the same QA functions, and the [Quickstart](#quickstart-30-seconds) already calls `verifyStoryboardWorkflow` from the root.
@@ -615,11 +625,12 @@ src/
   video-inspired/     frame sampling, character extraction, portrait extraction, new-story planning
   shared/             materializer, reference tokens, prompt options, zod schemas, helpers
   agent/              multi-agent orchestrator (LangGraph react agents) + prompt helpers
-  qa/                 verifyStoryboardWorkflow · runQaReworkLoop
+  qa/                 verifyStoryboardWorkflow · runQaReworkLoop · planWorkflowRerun · nodeFingerprint
 examples/
   demo.ts             offline 4-path demo (npm run demo)
   quickstart.ts       compile-checked 30-second quickstart
-  qa-only.ts          shotgraph/qa CI gate over stored workflows (exit 0/1/2)
+  qa-only.ts          shotgraph/qa CI gate over stored workflows (exit 0/1/2); static by default, --attempts gates recorded history
+  replay-shot.ts      offline replay planner: reuse vs rerun for one stored workflow + attempt (exit 0/1/2)
 scripts/
   demo.mjs            fast launcher: esbuild-bundles examples/demo.ts once, then runs it with Node
 tests/                Vitest suites (unit, state machine, QA, qa entry, e2e demo)

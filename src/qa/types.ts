@@ -57,6 +57,8 @@ export interface QaWorkflowSnapshot {
   characters?: WorkflowCharacter[]
   nodes: WorkflowNode[]
   edges: WorkflowEdge[]
+  /** Stored workflow id; when present it must equal `attempt.workflowId`. */
+  id?: string
   runtime?: Record<string, QaNodeRuntime>
   tasks?: QaTaskRecord[]
 }
@@ -127,4 +129,125 @@ export interface QaOptions {
   errorPenalty?: number
   /** Score deducted per warning issue. Default 5. */
   warningPenalty?: number
+}
+
+/** How a caller may choose to reuse recorded node outputs while planning a rerun. */
+export type QaReusePolicy = 'never' | 'same-inputs'
+
+/** Named artifacts a recorded node may expose. The primary one follows `pickRuntimeOutputUrl` order. */
+export type QaAttemptOutputField =
+  | 'output_url'
+  | 'video_url'
+  | 'audio_url'
+  | 'image_url'
+  | 'url'
+
+/**
+ * A host-supplied record of one workflow execution. This planner does not persist attempts:
+ * `fingerprint` is evidence from that attempt only and is never filled in from the current config.
+ */
+export interface QaAttempt {
+  runId: string
+  /** Must equal `payload.id` (the stored workflow id) or, when the payload has none, name the planned workflow. */
+  workflowId: string
+  /** Step number scopes reuse for a whole-workflow run: another attempt number with the same input is a different attempt. A local retry keeps it. */
+  attemptNumber?: number
+  /** Recorded node evidence keyed by node id; a missing entry is never backfilled. */
+  nodes: Record<string, QaNodeRuntime & { fingerprint?: string; inputs?: Record<string, string> }>
+}
+
+/**
+ * One node's settled evidence after it was (re-)executed inside an attempt: the runtime entry
+ * plus the fingerprint computed for that attempt's number and the artifact URLs it consumed.
+ */
+export interface QaNodeRetry {
+  nodeId: string
+  evidence: QaAttempt['nodes'][string]
+}
+
+/**
+ * The evidence one applied plan contributed to an attempt that stays in place: only the nodes the
+ * plan re-executed appear in `nodes`; every other recorded entry is inherited verbatim. Recorded
+ * failures that this plan replaced are named in `supersedes` (as `<nodeId>:failed`) so replacing a
+ * failure is always explicit. `resetNodes: true` drops inherited entries — for a restructured
+ * attempt, start a new `QaAttempt` (new attempt number) instead.
+ */
+export interface QaAttemptRetry {
+  runId: string
+  workflowId: string
+  attemptNumber?: number
+  nodes: QaAttempt['nodes']
+  supersedes?: string[]
+  resetNodes?: boolean
+}
+
+export type QaRerunReason =
+  | 'reuse-policy-never'
+  | 'status-not-succeeded'
+  | 'output-missing'
+  | 'input-changed'
+  | 'runtime-missing'
+  | 'fingerprint-missing'
+  | 'attempt-mismatch'
+  | 'attempt-invalid'
+  | 'qa-error'
+  | 'qa-ambiguous-error'
+  | 'upstream-rerun'
+  | 'upstream-blocked'
+  | 'invalid-reference'
+  | 'dependency-cycle'
+  | 'reference-missing'
+  | 'compose-inputs-missing'
+
+export interface QaRerunReasonDetail {
+  code: QaRerunReason
+  message: string
+  /** The node, attempt reason, or referenced input this reason points at, when there is one. */
+  nodeId?: string
+}
+
+export type QaRerunNodeAction = 'reuse' | 'rerun' | 'blocked'
+
+export interface QaRerunNodePlan {
+  nodeId: string
+  nodeType: WorkflowNode['type']
+  action: QaRerunNodeAction
+  reasons: QaRerunReason[]
+  /** Human-readable evidence for every reason, e.g. the recorded attempt it was compared against. */
+  details: QaRerunReasonDetail[]
+  /** Fingerprint of the current graph inputs (present for executable nodes). */
+  fingerprint?: string
+  /** Fingerprint recorded in the supplied attempt, when one exists. */
+  recordedFingerprint?: string
+}
+
+export interface QaRerunPlan {
+  runId?: string
+  workflowId: string
+  /** `same-inputs` by default; `never` never reuses, even when history matches. */
+  reusePolicy: QaReusePolicy
+  /** True unless the graph has a blocking structural or report problem. */
+  valid: boolean
+  /** Workflow-level problems: identity mismatch, invalid graph, unattributable QA error. */
+  blockers: QaRerunReasonDetail[]
+  /** Executable node ids to execute, in payload node order. */
+  rerun: string[]
+  /** Executable node ids whose recorded outputs may be kept, in payload node order. */
+  reuse: string[]
+  /** Executable node ids that must not run until a blocker is fixed, in payload node order. */
+  blocked: string[]
+  /** Static `text` nodes: neither executed nor reused. */
+  skipped: string[]
+  nodes: QaRerunNodePlan[]
+  counts: { nodes: number; rerun: number; reuse: number; blocked: number; skipped: number }
+}
+
+export interface QaRerunPlanOptions {
+  /** Default `'same-inputs'`; `'never'` forces a fresh execution of every executable node. */
+  reusePolicy?: QaReusePolicy
+}
+
+/** A graph node plus the id a stored workflow is known by. */
+export interface QaPlanWorkflowPayload extends QaWorkflowSnapshot {
+  id?: string
 }

@@ -13,6 +13,10 @@ import {
   type QaIssue,
   type QaWorkflowSnapshot,
   type QaOptions,
+  planWorkflowRerun,
+  nodeFingerprint,
+  type QaAttempt,
+  type QaRerunPlan,
 } from 'shotgraph'
 ```
 
@@ -339,6 +343,269 @@ const result = await runQaReworkLoop({
 
 Round 0: `video-output-missing` + `runtime-status-failed` + `compose-input-not-ready` → `passed: false`, `score: 40`.
 Round 1: `passed: true`, `score: 100`, `reworkAttempts: 1`, `stoppedReason: 'passed'`.
+
+---
+
+## Rerun planning: `planWorkflowRerun` and `nodeFingerprint`
+
+Before paying for generation again, a host wants to know which nodes must rerun and which recorded
+outputs may be kept. The planner is a **pure, synchronous, zero-dependency** function in the
+`shotgraph/qa` entry (also exported from the package root). It never calls a provider, never touches
+the network, never writes files and never reads the clock.
+
+```ts
+import { nodeFingerprint, planWorkflowRerun, type QaAttempt } from 'shotgraph/qa'
+// or from 'shotgraph'
+
+const plan = planWorkflowRerun(storedWorkflow.payload, attempt, report)
+// plan.valid, plan.rerun[], plan.reuse[], plan.blocked[], plan.skipped[], plan.nodes[], plan.blockers[]
+```
+
+**Reuse is a cost decision, not a correctness guarantee.** A node is planned for reuse when the
+inputs that feed it are provably the same inputs its recorded output was produced from. The planner
+cannot prove the recorded artifact is still reachable (no network), that the provider is
+deterministic, or that the output was any good — that is what the QA gate is for. A `reuse` entry
+means "you may skip paying for this node"; it is never a promise that the artifact exists or matches
+a fresh render.
+
+### Input: `QaAttempt`
+
+The attempt is **caller-supplied provenance** — the planner does not persist attempts and never
+backfills evidence from the current graph:
+
+```ts
+interface QaAttempt {
+  runId: string
+  /** Must equal `payload.id` (the stored workflow id); a payload without `id` is planned as this workflow. */
+  workflowId: string
+  /** Optional step number scopes reuse; a different attempt number is a different attempt. */
+  attemptNumber?: number
+  nodes: Record<string, QaNodeRuntime & {
+    /** Fingerprint recorded at attempt time (sha256 hex from `nodeFingerprint`). */
+    fingerprint?: string
+    /** Optional resolved inputs the node consumed, e.g. compose `inputNodeIds[i]`. */
+    inputs?: Record<string, string>
+  }>
+}
+```
+
+- **No history, no reuse.** A node missing from `attempt.nodes`, without a `fingerprint`, with a
+  `status` other than `'succeeded'`, or without a non-empty artifact URL (`outputUrl` /
+  `outputs.output_url` / `video_url` / `audio_url` / `image_url` / `url`) is planned to **rerun**
+  with the matching reason (`runtime-missing`, `fingerprint-missing`, `status-not-succeeded`,
+  `output-missing`). The planner never fills a missing fingerprint in from the current config.
+- **An attempt belongs to one workflow.** When the payload carries an `id` that differs from
+  `attempt.workflowId`, the plan is `valid: false` with an `attempt-mismatch` blocker, nothing is
+  reused and every executable node is marked `rerun` with `attempt-mismatch`. There is no
+  cross-workflow content matching: the same graph bytes under another workflow id is still not
+  reused.
+
+### Fingerprints: `nodeFingerprint(payload, nodeId, attemptNumber = 1)`
+
+A sha256 over the canonical JSON of everything that determines a node's computation:
+
+- the node's `type`, its **execution-relevant config** (`prompt`, `duration`, `aspect_ratio`,
+  `model`, `mode`, `image_url`, `image_urls`, `audio_url`, `sourceVideoUrl`, `script`, `inputNodeIds`,
+  … — cosmetic fields such as titles, positions, labels are ignored),
+- the `attemptNumber` (so a second run of the same graph is a different attempt),
+- the resolved `{{nodeId.field}}` artifact references in its config (the literal template text and
+  the artifact the upstream attempt recorded),
+- every incoming edge: its source, handles, and **the source node's own fingerprint, recursively**.
+  Changing an upstream node's prompt, or replacing an upstream node's recorded artifact URL,
+  therefore changes every transitive consumer's fingerprint down to compose. Dependency cycles are
+  detected and hashed with a cycle marker instead of recursing forever.
+
+The same payload and attempt always produce the same fingerprint, independent of object key order.
+`nodeFingerprint` throws `ShotgraphError('INVALID_QA_TARGET')` for an unknown node or a payload
+without `nodes` / `edges`, and `ShotgraphError('INVALID_QA_ATTEMPT')` for an attempt number that is
+not a positive integer.
+
+### Planning: `planWorkflowRerun(payload, attempt, report?, options?)`
+
+The pass order (each step only adds to a decision; nothing is removed):
+
+1. **Own evidence** — status, artifact, QA attribution, reuse policy. `text` nodes are static and
+   go to `skipped`.
+2. **Fingerprint comparison** — compare each executable node's current fingerprint against the
+   *recorded* one. Differs (or absent) → `rerun` with `input-changed` (or `fingerprint-missing`).
+   A consumer whose succeeded producer recorded no readable artifact gets `runtime-missing` on the
+   consumer and reruns; a missing record for the producer itself is the producer's
+   `runtime-missing` rerun, which then propagates as `upstream-rerun`.
+3. **Propagation** — a node planned to rerun makes every consumer rerun (`upstream-rerun`); a
+   blocked node blocks every consumer (`upstream-blocked`). Consumers are found through edges and
+   through `{{nodeId.field}}` placeholders, transitively.
+4. **Compose recorded inputs** — a compose attempt may record the resolved concat slots
+   (`inputNodeIds[i]` → URL). Any recorded slot whose current resolution differs marks the compose
+   stale (`input-changed`) even if a handcrafted fingerprint matched; likewise a recorded slot set
+   that never had an artifact for some `inputNodeIds[i]` when that slot now resolves to one.
+5. **QA report attribution** — every error-severity issue carrying a `nodeId` forces that node to
+   rerun (`qa-error`) and propagates downstream (`upstream-rerun`). Warnings never force a rerun.
+
+### `reusePolicy`
+
+| Value | Meaning |
+| --- | --- |
+| `'same-inputs'` (default) | Reuse a node when its recorded evidence matches the current inputs. |
+| `'never'` | Never reuse: every executable node is `rerun` with `reuse-policy-never`, even when the fingerprint matches and the status succeeded. Superseded downstream reasons are still reported. |
+| anything else | Throws `ShotgraphError('INVALID_QA_PLAN_OPTIONS')`. |
+
+### Result: `QaRerunPlan`
+
+```ts
+interface QaRerunPlan {
+  runId?: string
+  workflowId: string
+  reusePolicy: QaReusePolicy
+  valid: boolean                 // false when blockers[] is non-empty
+  blockers: QaRerunReasonDetail[] // workflow-level: attempt-mismatch, invalid graph, unattributable QA error
+  rerun: string[]                // executable node ids to execute, payload order
+  reuse: string[]                // executable node ids whose recorded outputs may be kept
+  blocked: string[]              // executable node ids that must not run until blockers are fixed
+  skipped: string[]              // static text nodes
+  nodes: QaRerunNodePlan[]       // per node: action, reasons[], details[], fingerprint, recordedFingerprint
+  counts: { nodes: number; rerun: number; reuse: number; blocked: number; skipped: number }
+}
+```
+
+`rerun`, `reuse` and `blocked` are disjoint and together cover every executable node in payload
+order; `nodes` preserves payload order too. The same payload + attempt + report + options always
+returns the same plan field for field, and the inputs are never mutated.
+
+### `rerun` vs `blocked` vs `valid: false`
+
+- **A `rerun` is scheduleable.** Missing history, a changed input, a changed upstream artifact, a
+  failed status, an empty output URL, a node-attributed QA error, a missing compose edge target's
+  artifact, or a bumped attempt number — all of these mean "run this again", and downstream
+  consumers rerun too.
+- **A `blocked` node is not scheduleable.** Only structurally invalid graphs produce it: a
+  `{{nodeId.field}}` pointing at a node that does not exist, a static `text` node, or an unknown
+  artifact field; a malformed template; a compose `inputNodeIds` list with unknown, duplicate,
+  missing-edge, wrong-order or self references; a dangling edge (the known endpoint is blocked);
+  a dependency cycle (every member and every downstream node is blocked). The named node and its
+  downstream carry `invalid-reference` / `dependency-cycle` / `compose-inputs-missing` /
+  `upstream-blocked`, while unrelated nodes may remain `reuse` for inspection. A cycle never
+  recurses infinitely.
+- **`valid: false`** means the plan as a whole must not be executed: at least one blocker exists.
+  Blockers are either graph-structural, an `attempt-mismatch`, an `attempt-invalid`, or an
+  unattributable QA error — an error with no `nodeId` (workflow-level, e.g.
+  `project-aspect-ratio-invalid`), an error naming an unknown node, one naming a non-executable
+  `text` node, or a malformed report object (`qa-ambiguous-error`). A report with no errors,
+  warnings only, or no report at all never blocks.
+
+Blockers and node reasons are stable codes (`QaRerunReason`), each with a human-readable `message`
+and, where one exists, the `nodeId` or input it points at:
+
+| Code | Where | Meaning |
+| --- | --- | --- |
+| `reuse-policy-never` | node | policy `never` forced a rerun |
+| `status-not-succeeded` | node | the attempt recorded a status other than `succeeded` |
+| `output-missing` | node | recorded status succeeded but no non-empty artifact URL |
+| `input-changed` | node | own config, upstream artifact or compose slot differs from the attempt |
+| `runtime-missing` | node | no runtime record, or a succeeded producer has no readable artifact |
+| `fingerprint-missing` | node | the attempt has no fingerprint for this node (never backfilled) |
+| `attempt-mismatch` | blocker | payload workflow id ≠ attempt workflow id |
+| `attempt-invalid` | blocker | attempt lacks `nodes`, or invalid `attemptNumber` |
+| `qa-error` | node | a QA report error names this node |
+| `qa-ambiguous-error` | blocker | a QA error that cannot be tied to an executable node |
+| `upstream-rerun` | node | an upstream node reruns (or has a QA error) so this one must too |
+| `upstream-blocked` | node | an upstream node is blocked |
+| `invalid-reference` | node/blocker | dangling `{{…}}` placeholder, dangling edge, compose list error, malformed template |
+| `dependency-cycle` | node/blocker | cycle, self input, or duplicate node id |
+| `reference-missing` | node (detail) | a valid placeholder's producer has no usable artifact in this attempt (rerun, not block) |
+| `compose-inputs-missing` | node/blocker | compose has no inputs, or an input has no edge to the compose node |
+
+### Rerunning from the CLI
+
+`examples/replay-shot.ts` prints the plan for one stored workflow and recorded attempt, offline and
+without writing anything:
+
+```bash
+npx tsx examples/replay-shot.ts tmp/demo              # plan the demo's failed video-shot-5 attempt
+npx tsx examples/replay-shot.ts tmp/demo --never      # force every node to rerun
+npx tsx examples/replay-shot.ts <dir> [workflow] [attempt] [--same-inputs|--never]
+```
+
+Exit codes: `0` plan valid (informational — `rerun[]` lists work the host still has to perform),
+`1` plan blocked (`valid: false`), `2` artifacts missing or unreadable. `examples/qa-only.ts`
+verifies each stored `<mode>.workflow.json` **statically** by default and never reads
+`*.attempt.json` (after `npm run demo`, `npx tsx examples/qa-only.ts tmp/demo` prints
+`4/4 workflows passed the QA gate.` and exits `0`, with rules 1 and 2 listed as skipped). Pass
+`--attempts` to gate against recorded history: the sibling `<mode>.attempt.json` becomes the
+`runtime` evidence (rules 1, 2 and the runtime half of rule 5 run), the demo's failed
+`video-shot-5` history fails `original.workflow.json` (`QA 40/100`, `3/4 workflows passed the QA
+gate.`, exit `1`), and an attempt file that exists but cannot be parsed fails as
+`unreadable attempt evidence`. A workflow without an attempt file stays in static mode under the
+opt-in.
+
+On the offline demo's failed `video-shot-5` attempt (`run-original-0001`, `attempt-1`), the measured
+plan is:
+
+```
+Replay plan for wf-0001 (run run-original-0001, policy same-inputs) — valid: true
+  reuse   charcard-1, charcard-2, charcard-3, ai-short-primary-image
+  reuse   video-shot-1, video-shot-2, video-shot-3, video-shot-4, video-shot-6
+  rerun   video-shot-5        — qa-error, status-not-succeeded
+  rerun   compose-final       — input-changed, upstream-rerun
+Rerun (2): video-shot-5, compose-final
+Reuse (9): charcard-1, charcard-2, charcard-3, ai-short-primary-image, video-shot-1, video-shot-2, video-shot-3, video-shot-4, video-shot-6
+```
+
+The five healthy shots were recorded with the same inputs they have now, so they are reusable; only
+the failed shot and the compose that consumes its artifact must run again. With `--never` the same
+attempt reuses nothing (`Reuse (0)`, `Rerun (11)`).
+
+### In-place retries: a local repair is not a new attempt
+
+`attemptNumber` scopes reuse for a **whole-workflow** run: a different attempt number (or a new
+whole-workflow attempt's fresh fingerprints) never reuses the old records, and that stays true. A
+**partial retry** — fixing the failed node and the nodes downstream of it while keeping the rest —
+is the same attempt and must not bump the number, or every untouched node would suddenly look
+stale. The helpers exported from `shotgraph/qa` record such a retry structurally, without diffing
+configs or re-deriving fingerprints from anything but the settled record:
+
+```ts
+import {
+  carryForwardAttempt, recordNodeRetries, recordNodeRetry, resolveRecordedInputs,
+} from 'shotgraph/qa'
+
+// 1) When the attempt was first recorded (or any node executed): pin its fingerprint to the
+//    attempt number that produced the artifact, with the inputs read back from the runtime.
+const evidence = recordNodeRetry(payload, { nodeId: 'video-shot-5', attemptNumber: 1, runtime }).evidence
+
+// 2) After the host executed exactly plan.rerun inside the same attempt:
+const applied = recordNodeRetries(payload, attempt, plan.rerun, nextRuntime)
+const repaired = carryForwardAttempt(attempt, applied)   // same runId, same attemptNumber
+```
+
+- `recordNodeRetries(payload, previous, rerun, runtime)` builds the evidence for exactly the nodes
+  the plan re-executed, at the attempt's own number, with resolved `inputs` taken from the runtime
+  (`resolveRecordedInputs`: placeholders and compose `inputNodeIds[i]` slots). A node whose recorded
+  entry failed and is now succeeded is listed in `supersedes` (`<nodeId>:failed`); a rerun node the
+  host recorded no runtime entry for is an error.
+- `carryForwardAttempt(previous, applied)` keeps every untouched node's recorded entry **verbatim**
+  (same object: status, artifact URL, fingerprint, inputs) and replaces only the nodes in
+  `applied.nodes`. Replacing a recorded failure requires its explicit supersession; superseding a
+  record that had succeeded, or one for another node, throws `INVALID_QA_ATTEMPT`. A different
+  `attemptNumber` is refused — start a new `QaAttempt` instead. Nothing missing is backfilled.
+- Re-planning the repaired workflow against the repaired attempt with the passing report therefore
+  yields `valid: true`, `rerun: []` and every executable node reused. An edit afterwards still
+  invalidates only that node and its consumers.
+- `compose` recorded inputs: a slot the record never had an artifact for (its producer had failed)
+  is not evidence of what the export contained, so if that slot now resolves to an artifact the
+  recorded export predates an input → `input-changed` and compose reruns.
+
+The offline demo proves this end to end. `npm run demo` plans the failed attempt (rerun
+`video-shot-5`, `compose-final`; reuse 9), records the host's partial retry in the same attempt 1
+(`run-original-0001`), and re-plans with the passing report:
+
+```
+repairedAttempt  run-original-0001 · wf-0001 · attemptNumber 1 · rerun nodes video-shot-5, compose-final
+postReworkPlan   valid: true · reuse 11 · rerun 0
+```
+
+The 9 unchanged nodes keep the exact recorded fingerprints/artifacts; the two rerun nodes carry new
+succeeded evidence; the unchanged workflow with the passing report plans **zero reruns**. Both facts
+are asserted in `tests/e2e-demo.test.ts` and `tests/rerun-plan.test.ts`.
 
 ---
 

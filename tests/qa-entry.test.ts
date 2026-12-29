@@ -13,6 +13,8 @@ import {
   DEFAULT_QA_OPTIONS,
   QA_RULES,
   ShotgraphError as RootShotgraphError,
+  nodeFingerprint as nodeFingerprintFromRoot,
+  planWorkflowRerun as planFromRoot,
   verifyStoryboardWorkflow as verifyFromRoot,
   type QaNodeRuntime,
   type QaWorkflowSnapshot,
@@ -111,9 +113,10 @@ describe('shotgraph/qa entry — behaviour parity with the root export', () => {
 
   it('QA 入口的运行时 import 闭包不含任何第三方包（无 LangGraph / zod）', () => {
     const closure = valueImportClosure(path.join(repoRoot, 'src', 'qa', 'index.ts'))
-    expect(closure.bareSpecifiers).toEqual([])
+    expect(closure.bareSpecifiers).toEqual(['node:crypto'])
     expect(closure.files).toEqual([
       path.join('src', 'qa', 'index.ts'),
+      path.join('src', 'qa', 'rerun-plan.ts'),
       path.join('src', 'qa', 'rework-loop.ts'),
       path.join('src', 'qa', 'verify.ts'),
       path.join('src', 'shared', 'errors.ts'),
@@ -152,7 +155,44 @@ describe('package manifests expose the qa subpath', () => {
     const source = readFileSync(path.join(repoRoot, 'examples', 'qa-only.ts'), 'utf8')
     expect(source).toContain("from 'shotgraph/qa'")
     const imports = [...source.matchAll(/from\s+['"]([^'"]+)['"]/g)].map((match) => match[1]!)
-    expect(imports.sort()).toEqual(['node:fs/promises', 'node:path', 'shotgraph/qa'])
+    expect(imports.sort()).toEqual(['../src/qa/cli-plan', 'node:fs/promises', 'node:path', 'shotgraph/qa'])
+  })
+
+  it('examples/replay-shot.ts 只用 shotgraph/qa、本地 QA 辅助与 node 内置模块', () => {
+    const source = readFileSync(path.join(repoRoot, 'examples', 'replay-shot.ts'), 'utf8')
+    expect(source).toContain("from 'shotgraph/qa'")
+    const imports = [...source.matchAll(/from\s+['"]([^'"]+)['"]/g)].map((match) => match[1]!)
+    expect(imports.sort()).toEqual(['../src/qa/cli-plan', 'node:fs/promises', 'node:path', 'shotgraph/qa'])
+  })
+})
+
+describe('shotgraph/qa entry — rerun planner parity', () => {
+  it('根入口与 qa 子路径导出同一对规划函数', () => {
+    expect(qaEntry.nodeFingerprint).toBe(nodeFingerprintFromRoot)
+    expect(qaEntry.planWorkflowRerun).toBe(planFromRoot)
+    const attempt = {
+      runId: 'entry-1',
+      workflowId: fixture.workflowId,
+      nodes: {
+        'video-shot-1': {
+          ...fixture.runtime['video-shot-1']!,
+          fingerprint: qaEntry.nodeFingerprint(fixture.payload, 'video-shot-1'),
+        },
+      },
+    }
+    const fromQa = qaEntry.planWorkflowRerun(fixture.payload, attempt)
+    const fromRoot = planFromRoot(fixture.payload, attempt)
+    expect(fromQa).toEqual(fromRoot)
+    const shot1 = fromQa.nodes.find((node) => node.nodeId === 'video-shot-1')
+    const shot5 = fromQa.nodes.find((node) => node.nodeId === 'video-shot-5')
+    expect(shot1?.action).toBe('rerun')
+    expect(shot1?.reasons).toContain('upstream-rerun')
+    expect(shot5?.action).toBe('rerun')
+    expect(shot5?.reasons).toContain('runtime-missing')
+    expect(fromQa.reuse).toEqual([])
+    expect(fromQa.rerun).toEqual(fromQa.nodes.map((node) => node.nodeId))
+    expect(fromQa.rerun).toContain('compose-final')
+    expect(fromQa.rerun).toContain('video-shot-5')
   })
 })
 
