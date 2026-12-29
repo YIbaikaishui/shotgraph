@@ -3,7 +3,8 @@
  * propagation, artifact swaps, input order changes, invalid references, cycles and the CLI.
  */
 import { execFile } from 'node:child_process'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
@@ -1004,7 +1005,9 @@ describe('offline CLI — replay-shot.ts and qa-only.ts against real demo output
   let workDir: string
 
   beforeAll(async () => {
-    workDir = await mkdtemp(path.join(repoRoot, 'tmp', 'rerun-plan-test-'))
+    // The CLI tests run against a clean checkout too: `tmp/` is gitignored and does not exist
+    // there, so the working directory comes from the OS temp dir (as the other suites do).
+    workDir = await mkdtemp(path.join(os.tmpdir(), 'shotgraph-rerun-cli-'))
     demoDir = path.join(workDir, 'demo')
     const ports = createMockPorts()
     void ports
@@ -1068,7 +1071,6 @@ describe('offline CLI — replay-shot.ts and qa-only.ts against real demo output
     const first = await runTsx('replay-shot.ts', ['tmp-does-not-exist'])
     expect(first.code).toBe(2)
     const clean = path.join(workDir, 'clean')
-    const { mkdir } = await import('node:fs/promises')
     await mkdir(clean, { recursive: true })
     await writeFile(path.join(clean, 'original.workflow.json'), await readFile(path.join(demoDir, 'original.workflow.json'), 'utf8'))
     await writeFile(path.join(clean, 'original.attempt.json'), await readFile(path.join(demoDir, 'original.attempt.json'), 'utf8'))
@@ -1085,7 +1087,6 @@ describe('offline CLI — replay-shot.ts and qa-only.ts against real demo output
 
   it('replay-shot exits 1 for a blocked graph and 2 for unreadable attempt evidence', async () => {
     const blockedDir = path.join(workDir, 'blocked')
-    const { mkdir } = await import('node:fs/promises')
     await mkdir(blockedDir, { recursive: true })
     const stored = JSON.parse(await readFile(path.join(demoDir, 'original.workflow.json'), 'utf8')) as { payload: WorkflowCreatePayload }
     stored.payload.edges.push({ id: 'edge-ghost', sourceNodeId: 'ghost', targetNodeId: 'video-shot-1' })
@@ -1107,7 +1108,7 @@ describe('offline CLI — replay-shot.ts and qa-only.ts against real demo output
 
   it('qa-only defaults to static verification and only consults attempt history with --attempts', async () => {
     const portal = path.join(workDir, 'gate')
-    const { mkdir, cp } = await import('node:fs/promises')
+    const { cp } = await import('node:fs/promises')
     await mkdir(portal, { recursive: true })
     for (const name of ['original.workflow.json', 'reference_video.workflow.json', 'video_inspired.workflow.json', 'reference_fixed.workflow.json']) {
       await cp(path.join(demoDir, name), path.join(portal, name))
@@ -1162,7 +1163,6 @@ describe('offline CLI — replay-shot.ts and qa-only.ts against real demo output
   })
 
   it('qa-only exits 1 for a workflow that fails the static gate and 2 for missing artifacts', async () => {
-    const { mkdir } = await import('node:fs/promises')
     const badDir = path.join(workDir, 'gate-bad')
     await mkdir(badDir, { recursive: true })
     const stored = JSON.parse(await readFile(path.join(demoDir, 'original.workflow.json'), 'utf8')) as { payload: WorkflowCreatePayload }
